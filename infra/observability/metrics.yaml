@@ -1,0 +1,27 @@
+# OfflineMesh Observability Metrics (TRD §10.2)
+# Do not log raw source-code text as a default observability field.
+metrics:
+  - name: local_persist_ms
+    type: histogram
+    description: Edit-to-IndexedDB completion latency
+  - name: sync_pending_updates
+    type: gauge
+    description: Pending local update count and estimated bytes
+  - name: reconnect_duration_ms
+    type: histogram
+    description: Time from transport reconnect to project synchronization completion
+  - name: server_persist_ms
+    type: histogram
+    description: Time to durable binary state persistence
+  - name: replica_convergence_failures
+    type: counter
+    description: Invariant failures where supported checks differ after expected sync
+  - name: conflict_flags_total
+    type: counter
+    description: Conflict items by class and detector version
+  - name: storage_quota_errors
+    type: counter
+    description: Local persistence failures by browser/storage bucket
+  - name: document_load_ms
+    type: histogram
+    description: Time to load manifest and an opened file document

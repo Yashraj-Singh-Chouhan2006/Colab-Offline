@@ -1,0 +1,25 @@
+{
+  "name": "offlinemesh",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OfflineMesh: A local-first collaborative code editor for disconnected software teams",
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "dev": "pnpm --filter \"@offlinemesh/*\" --parallel dev",
+    "build": "pnpm --filter \"@offlinemesh/*\" build",
+    "typecheck": "pnpm --filter \"@offlinemesh/*\" typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "pnpm --filter \"@offlinemesh/*\" lint"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8",
+    "yjs": "^13.6.20"
+  }
+}
