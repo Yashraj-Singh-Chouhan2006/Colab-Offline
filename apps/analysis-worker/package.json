@@ -10,8 +10,8 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@offlinemesh/language-analysis": "workspace:*",
-    "@offlinemesh/shared-types": "workspace:*"
+    "@offlinemesh/contracts": "workspace:*",
+    "@offlinemesh/semantic-analysis": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

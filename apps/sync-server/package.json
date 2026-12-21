@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@hocuspocus/server": "^2.15.2",
-    "@offlinemesh/shared-types": "workspace:*",
+    "@offlinemesh/contracts": "workspace:*",
     "yjs": "^13.6.20"
   },
   "devDependencies": {

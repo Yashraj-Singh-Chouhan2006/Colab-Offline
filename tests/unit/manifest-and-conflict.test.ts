@@ -1,23 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import {
   WorkspaceManifest,
+  deriveSyncState,
   normalizeProjectPath,
-} from '../../packages/project-manifest/src/index';
+} from '../../packages/crdt-engine/src/index';
 import {
   ConflictJournal,
   classifyFileEditConflict,
-} from '../../packages/conflict-core/src/index';
-import { deriveSyncState } from '../../packages/sync-client/src/index';
-import { getFileRoomName, getManifestRoomName } from '../../packages/shared-types/src/index';
+} from '../../packages/conflict-engine/src/index';
+import { getFileRoomName, getManifestRoomName } from '../../packages/contracts/src/index';
 
-describe('shared-types & room naming', () => {
+describe('contracts & room naming', () => {
   it('builds deterministic room names from tenantId, projectId, and fileId', () => {
     expect(getManifestRoomName('t1', 'p1')).toBe('tenant/t1/projects/p1/manifest');
     expect(getFileRoomName('t1', 'p1', 'f1')).toBe('tenant/t1/projects/p1/files/f1');
   });
 });
 
-describe('project-manifest', () => {
+describe('crdt-engine manifest', () => {
   it('rejects path traversal and normalizes slashes', () => {
     expect(normalizeProjectPath('/src\\utils//format.ts')).toBe('src/utils/format.ts');
     expect(() => normalizeProjectPath('../secrets.txt')).toThrow();
@@ -40,7 +40,7 @@ describe('project-manifest', () => {
   });
 });
 
-describe('conflict-core', () => {
+describe('conflict-engine', () => {
   it('classifies overlapping edits and preserves candidate snapshots after resolution', () => {
     const base = 'function calc() {\n  return 1;\n}';
     const local = 'function calc() {\n  return 2;\n}';
@@ -71,7 +71,7 @@ describe('conflict-core', () => {
   });
 });
 
-describe('sync-client state derivation', () => {
+describe('crdt-engine synchronization state derivation', () => {
   it('never reports fully_synced while offline or with pending updates', () => {
     expect(
       deriveSyncState({

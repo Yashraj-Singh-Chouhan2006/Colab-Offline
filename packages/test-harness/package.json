@@ -11,8 +11,8 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@offlinemesh/project-manifest": "workspace:*",
-    "@offlinemesh/shared-types": "workspace:*",
+    "@offlinemesh/contracts": "workspace:*",
+    "@offlinemesh/crdt-engine": "workspace:*",
     "yjs": "^13.6.20"
   },
   "devDependencies": {

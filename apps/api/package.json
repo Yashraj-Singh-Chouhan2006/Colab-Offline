@@ -12,7 +12,7 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
-    "@offlinemesh/shared-types": "workspace:*",
+    "@offlinemesh/contracts": "workspace:*",
     "fastify": "^5.1.0"
   },
   "devDependencies": {

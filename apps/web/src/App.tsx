@@ -1,8 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { FileId, FileRecord, SyncState } from '@offlinemesh/shared-types';
-import { WorkspaceManifest } from '@offlinemesh/project-manifest';
-import { DocumentRegistry, deriveSyncState } from '@offlinemesh/sync-client';
-import { ConflictJournal } from '@offlinemesh/conflict-core';
+import { FileId, FileRecord, SyncState } from '@offlinemesh/contracts';
+import { DocumentRegistry, WorkspaceManifest, deriveSyncState } from '@offlinemesh/crdt-engine';
+import { ConflictJournal } from '@offlinemesh/conflict-engine';
 import { SyncStatusBadge } from './components/SyncStatusBadge';
 import { FileExplorer } from './components/FileExplorer';
 import { CodeEditor } from './components/CodeEditor';

@@ -1,5 +1,5 @@
 import React from 'react';
-import { FileId, FileRecord } from '@offlinemesh/shared-types';
+import { FileId, FileRecord } from '@offlinemesh/contracts';
 
 export interface FileExplorerProps {
   files: FileRecord[];

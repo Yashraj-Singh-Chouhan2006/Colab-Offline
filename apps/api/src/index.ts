@@ -5,7 +5,7 @@ import {
   WorkspaceRole,
   canEdit,
   canManageMembers,
-} from '@offlinemesh/shared-types';
+} from '@offlinemesh/contracts';
 
 const app = Fastify({ logger: true });
 

@@ -1,6 +1,6 @@
 import * as Y from 'yjs';
-import { WorkspaceManifest } from '@offlinemesh/project-manifest';
-import { FileId, ProjectId } from '@offlinemesh/shared-types';
+import { WorkspaceManifest, createFileDoc, getFileText } from '@offlinemesh/crdt-engine';
+import { FileId, ProjectId } from '@offlinemesh/contracts';
 
 export interface ProjectReplica {
   replicaId: string;
@@ -19,7 +19,7 @@ export function createProjectReplica(replicaId: string, projectId: ProjectId): P
 export function getOrCreateFileDoc(replica: ProjectReplica, fileId: FileId): Y.Doc {
   let doc = replica.files.get(fileId);
   if (!doc) {
-    doc = new Y.Doc({ guid: `file:${fileId}` });
+    doc = createFileDoc(fileId);
     replica.files.set(fileId, doc);
   }
   return doc;
@@ -45,7 +45,7 @@ export function normalizeReplicaSnapshot(replica: ProjectReplica): Record<string
   const snapshot: Record<string, string> = {};
   for (const record of replica.manifest.listActiveFiles()) {
     const doc = replica.files.get(record.fileId);
-    const content = doc ? doc.getText('content').toString() : '';
+    const content = doc ? getFileText(doc).toString() : '';
     snapshot[`${record.fileId}:${record.path}`] = content;
   }
   return snapshot;
