@@ -1,104 +1,249 @@
 import React, { useMemo, useState } from 'react';
-import { FileId, FileRecord, SyncState } from '@offlinemesh/contracts';
-import { DocumentRegistry, WorkspaceManifest, deriveSyncState } from '@offlinemesh/crdt-engine';
-import { ConflictJournal } from '@offlinemesh/conflict-engine';
-import { SyncStatusBadge } from './components/SyncStatusBadge';
-import { FileExplorer } from './components/FileExplorer';
-import { CodeEditor } from './components/CodeEditor';
-import { ConflictPanel } from './components/ConflictPanel';
-
-const DEMO_TENANT_ID = 'demo-tenant';
-const DEMO_PROJECT_ID = 'demo-project';
-const DEMO_USER_ID = 'demo-user';
+import { CollaborativeAwareness, detectLanguageId } from './adapters';
+import {
+  ActivityBar,
+  BottomPanel,
+  CodeEditor,
+  CollaborationPanel,
+  ConflictPanel,
+  EditorTabs,
+  EmptyState,
+  ErrorBoundary,
+  ErrorState,
+  FileExplorer,
+  LoadingState,
+  ReconnectingBanner,
+  StatusBar,
+  SyncInfoPanel,
+  TopToolbar,
+} from './components';
+import { pickPresenceColor, useCollaboration, useWorkspace } from './hooks';
+import { ActivityView } from './types/ide';
 
 export const App: React.FC = () => {
-  const manifest = useMemo(() => {
-    const m = new WorkspaceManifest(DEMO_PROJECT_ID);
-    if (m.listActiveFiles().length === 0) {
-      m.createFile({ fileId: 'file-app', path: 'src/App.tsx', actorId: DEMO_USER_ID });
-      m.createFile({ fileId: 'file-api', path: 'src/api.ts', actorId: DEMO_USER_ID });
-    }
-    return m;
-  }, []);
+  const workspace = useWorkspace();
+  const [awareness, setAwareness] = useState<CollaborativeAwareness | null>(null);
+  const [searchBarOpen, setSearchBarOpen] = useState(false);
 
-  const registry = useMemo(() => new DocumentRegistry(), []);
-  const journal = useMemo(() => new ConflictJournal(), []);
-
-  const [files, setFiles] = useState<FileRecord[]>(() => manifest.listActiveFiles());
-  const [activeFileId, setActiveFileId] = useState<FileId | null>(files[0]?.fileId ?? null);
-  const [isOnline, setIsOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  const localUser = useMemo(
+    () => ({
+      userId: workspace.userId,
+      name: workspace.userName,
+      color: pickPresenceColor(workspace.userId),
+    }),
+    [workspace.userId, workspace.userName],
   );
-  const [localPersisted, setLocalPersisted] = useState<boolean>(false);
-  const [hasLocalError, setHasLocalError] = useState<boolean>(false);
 
-  React.useEffect(() => {
-    const onOnline = () => setIsOnline(true);
-    const onOffline = () => setIsOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
-  }, []);
-
-  const conflicts = journal.listByProject(DEMO_PROJECT_ID);
-  const syncState: SyncState = deriveSyncState({
-    isOnline,
-    hasLocalError,
-    hasUnresolvedConflicts: conflicts.some((c) => c.status !== 'resolved'),
-    localPersisted,
-    pendingUpdates: isOnline ? 0 : 1,
-    isSyncing: false,
+  const collaborators = useCollaboration({
+    awareness,
+    localUser,
+    activeFileId: workspace.activeFileId,
   });
 
-  const activeEntry = activeFileId
-    ? registry.acquireFileDoc(DEMO_TENANT_ID, DEMO_PROJECT_ID, activeFileId)
-    : null;
+  const handleSelectActivity = (view: ActivityView) => {
+    if (view === 'search') {
+      setSearchBarOpen(true);
+      workspace.setActiveActivity('explorer');
+      if (!workspace.sidebarOpen) workspace.setSidebarOpen(true);
+      return;
+    }
 
-  const handleCreateFile = () => {
-    const name = window.prompt('New file path (e.g. src/utils/format.ts):');
-    if (!name) return;
-    const fileId = crypto.randomUUID();
-    manifest.createFile({ fileId, path: name, actorId: DEMO_USER_ID });
-    setFiles(manifest.listActiveFiles());
-    setActiveFileId(fileId);
+    if (view === 'conflicts') {
+      workspace.setConflictPanelOpen(true);
+      workspace.setActiveActivity('conflicts');
+      return;
+    }
+
+    if (workspace.sidebarOpen && workspace.activeActivity === view) {
+      workspace.setSidebarOpen(false);
+    } else {
+      workspace.setActiveActivity(view);
+      workspace.setSidebarOpen(true);
+    }
   };
 
-  return (
-    <div className="workspace-shell">
-      <header className="topbar">
-        <div className="topbar__brand">OfflineMesh</div>
-        <SyncStatusBadge state={syncState} />
-      </header>
+  const activeLanguageId = workspace.activeFile
+    ? detectLanguageId(workspace.activeFile.path)
+    : undefined;
 
-      <main className="workspace-main">
-        <FileExplorer
-          files={files}
-          activeFileId={activeFileId}
-          onSelectFile={setActiveFileId}
-          onCreateFile={handleCreateFile}
+  const apiBaseUrl =
+    typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_URL
+      ? String(import.meta.env.VITE_API_URL)
+      : 'http://localhost:4000';
+
+  return (
+    <div className="ide-shell">
+      <TopToolbar
+        projects={workspace.projects}
+        activeProjectId={workspace.activeProjectId}
+        onSelectProject={workspace.selectProject}
+        syncState={workspace.syncState}
+        connectionStatus={workspace.connectionStatus}
+        onRetryConnection={workspace.retryConnection}
+        collaborators={collaborators}
+        openConflictCount={workspace.openConflicts.length}
+        sidebarOpen={workspace.sidebarOpen}
+        onToggleSidebar={() => workspace.setSidebarOpen((v) => !v)}
+        bottomPanelOpen={workspace.bottomPanelOpen}
+        onToggleBottomPanel={() => workspace.setBottomPanelOpen((v) => !v)}
+        conflictPanelOpen={workspace.conflictPanelOpen}
+        onToggleConflictPanel={() => workspace.setConflictPanelOpen((v) => !v)}
+      />
+
+      {workspace.connectionStatus === 'reconnecting' && (
+        <ReconnectingBanner onRetry={workspace.retryConnection} />
+      )}
+
+      {workspace.errorMessage && (
+        <div className="global-error-bar" role="alert">
+          <span>{workspace.errorMessage}</span>
+          <button
+            type="button"
+            className="btn btn--ghost btn--xs"
+            onClick={() => workspace.setErrorMessage(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="ide-body">
+        <ActivityBar
+          activeView={workspace.activeActivity}
+          sidebarOpen={workspace.sidebarOpen}
+          conflictCount={workspace.openConflicts.length}
+          collaboratorCount={collaborators.length}
+          onSelectView={handleSelectActivity}
         />
 
-        <section className="editor-pane">
-          {activeEntry ? (
-            <CodeEditor
-              docName={activeEntry.roomName}
-              doc={activeEntry.doc}
-              onLocalPersisted={() => setLocalPersisted(true)}
-              onLocalError={() => setHasLocalError(true)}
+        {workspace.sidebarOpen && (
+          <div className="ide-sidebar">
+            {workspace.activeActivity === 'collaboration' ? (
+              <CollaborationPanel
+                collaborators={collaborators}
+                files={workspace.files}
+                isOnline={workspace.isOnline}
+                usingNativeCrdtApi={workspace.usingNativeCrdtApi}
+              />
+            ) : workspace.activeActivity === 'settings' ? (
+              <SyncInfoPanel
+                syncState={workspace.syncState}
+                isOnline={workspace.isOnline}
+                localPersisted={workspace.localPersisted}
+                serverPersisted={workspace.serverPersisted}
+                lastLocalSaveAt={workspace.lastLocalSaveAt}
+                lastServerSyncAt={workspace.lastServerSyncAt}
+                usingNativeCrdtApi={workspace.usingNativeCrdtApi}
+                apiBaseUrl={apiBaseUrl}
+              />
+            ) : (
+              <FileExplorer
+                files={workspace.files}
+                activeFileId={workspace.activeFileId}
+                isLoading={workspace.isLoading}
+                onSelectFile={workspace.selectFile}
+                onCreateFile={workspace.createFile}
+                onRenameFile={workspace.renameFile}
+                onMoveFile={workspace.moveFile}
+                onDeleteFile={workspace.deleteFile}
+              />
+            )}
+          </div>
+        )}
+
+        <main className="ide-main">
+          <div className="ide-editor-area">
+            <EditorTabs
+              tabs={workspace.tabs}
+              files={workspace.files}
+              activeFileId={workspace.activeFileId}
+              onSelectTab={workspace.selectFile}
+              onCloseTab={workspace.closeTab}
+              onTogglePinTab={workspace.togglePinTab}
             />
-          ) : (
-            <div className="empty-state">Select or create a file to begin editing.</div>
+
+            <div className="ide-editor-canvas">
+              <ErrorBoundary fallbackTitle="Code editor encountered an error">
+                {workspace.isLoading ? (
+                  <LoadingState label="Opening workspace…" />
+                ) : workspace.activeFile ? (
+                  <CodeEditor
+                    tenantId={workspace.tenantId}
+                    projectId={workspace.activeProjectId}
+                    fileId={workspace.activeFile.fileId}
+                    filePath={workspace.activeFile.path}
+                    languageId={workspace.activeFile.languageId}
+                    user={localUser}
+                    openCollaborativeFile={workspace.openCollaborativeFile}
+                    onLocalPersisted={workspace.handleLocalPersisted}
+                    onLocalError={workspace.handleLocalError}
+                    onDocumentEdited={workspace.handleDocumentEdited}
+                    onCursorChange={workspace.setCursorPosition}
+                    onAwarenessReady={setAwareness}
+                    searchBarOpen={searchBarOpen}
+                    onSearchBarOpenChange={setSearchBarOpen}
+                  />
+                ) : workspace.errorMessage ? (
+                  <ErrorState
+                    message={workspace.errorMessage}
+                    onRetry={() => workspace.setErrorMessage(null)}
+                  />
+                ) : (
+                  <EmptyState
+                    title="No file open"
+                    description="Select a file from the explorer or create a new source file. Your work is automatically persisted locally for offline editing."
+                    actionLabel="Create src/index.ts"
+                    onAction={() => {
+                      void workspace.createFile('src/index.ts');
+                    }}
+                  />
+                )}
+              </ErrorBoundary>
+            </div>
+
+            {workspace.conflictPanelOpen && (
+              <ConflictPanel
+                reports={workspace.conflictReports}
+                onResolve={(id, strategy) => {
+                  void workspace.resolveConflict(id, strategy);
+                }}
+                onSelectFile={workspace.selectFile}
+                showEmptyState
+              />
+            )}
+          </div>
+
+          {workspace.bottomPanelOpen && (
+            <BottomPanel
+              activeTab={workspace.bottomPanelTab}
+              onSelectTab={workspace.setBottomPanelTab}
+              onClose={() => workspace.setBottomPanelOpen(false)}
+              logs={workspace.logs}
+              onClearLogs={workspace.clearLogs}
+              conflicts={workspace.conflictReports}
+              isOnline={workspace.isOnline}
+              onSelectFile={workspace.selectFile}
+            />
           )}
-          <ConflictPanel
-            conflicts={conflicts}
-            getSnapshot={(ref) => journal.getSnapshot(ref)}
-            onResolve={(id, strategy) => journal.resolveConflict(id, strategy, DEMO_USER_ID)}
-          />
-        </section>
-      </main>
+        </main>
+      </div>
+
+      <StatusBar
+        connectionStatus={workspace.connectionStatus}
+        syncState={workspace.syncState}
+        localPersisted={workspace.localPersisted}
+        serverPersisted={workspace.serverPersisted}
+        pendingUpdates={workspace.pendingUpdates}
+        activeLanguageId={activeLanguageId}
+        cursorPosition={workspace.cursorPosition}
+        openConflictCount={workspace.openConflicts.length}
+        collaboratorCount={collaborators.length}
+        onOpenConflicts={() => workspace.setConflictPanelOpen(true)}
+        onOpenCollaboration={() => {
+          workspace.setActiveActivity('collaboration');
+          workspace.setSidebarOpen(true);
+        }}
+      />
     </div>
   );
 };
