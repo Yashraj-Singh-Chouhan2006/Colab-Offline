@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Server } from '@hocuspocus/server';
+import { Hocuspocus } from '@hocuspocus/server';
 import { jwtVerify } from 'jose';
 import * as Y from 'yjs';
 import { DurablePersistAck, WorkspaceRole, canEdit } from '@offlinemesh/contracts';
@@ -21,6 +21,7 @@ export interface SyncServerOptions {
   store: SyncPersistenceStore;
   allowedOrigins?: string[];
   maxConnections?: number;
+  maxMessageBytes?: number;
   onDurablePersist?: (ack: DurablePersistAck) => void;
 }
 
@@ -40,6 +41,7 @@ export function createSyncServer(options: SyncServerOptions) {
     store,
     allowedOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'],
     maxConnections = 500,
+    maxMessageBytes = 2_097_152, // 2 MB WebSocket payload limit
     onDurablePersist,
   } = options;
 
@@ -55,7 +57,7 @@ export function createSyncServer(options: SyncServerOptions) {
 
   let activeConnections = 0;
 
-  const server = Server.configure({
+  const server = new Hocuspocus({
     port,
     debounce: 200,
     maxDebounce: 1000,
@@ -95,6 +97,11 @@ export function createSyncServer(options: SyncServerOptions) {
     },
     async onDisconnect() {
       activeConnections = Math.max(0, activeConnections - 1);
+    },
+    async beforeHandleMessage(data) {
+      if (data.update && data.update.byteLength > maxMessageBytes) {
+        throw new Error('WebSocket payload size limit exceeded');
+      }
     },
     async onAuthenticate(data) {
       if (!data.token) {
@@ -162,6 +169,9 @@ export function createSyncServer(options: SyncServerOptions) {
           stateHash: saved.stateHash || crypto.createHash('sha256').update(binaryState).digest('hex'),
           persistedAt: saved.updatedAt,
         };
+        if (typeof (data.document as { broadcastStateless?: unknown }).broadcastStateless === 'function') {
+          data.document.broadcastStateless(JSON.stringify({ type: 'durable_ack', ...ack }));
+        }
         onDurablePersist?.(ack);
       } catch (err) {
         metrics.persistenceFailuresTotal += 1;
