@@ -20,12 +20,12 @@ importers:
 
   apps/analysis-worker:
     dependencies:
-      '@offlinemesh/language-analysis':
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../../packages/language-analysis
-      '@offlinemesh/shared-types':
+        version: link:../../packages/contracts
+      '@offlinemesh/semantic-analysis':
         specifier: workspace:*
-        version: link:../../packages/shared-types
+        version: link:../../packages/semantic-analysis
     devDependencies:
       '@types/node':
         specifier: ^22.10.0
@@ -36,9 +36,9 @@ importers:
 
   apps/api:
     dependencies:
-      '@offlinemesh/shared-types':
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../../packages/shared-types
+        version: link:../../packages/contracts
       fastify:
         specifier: ^5.1.0
         version: 5.12.10
@@ -64,9 +64,9 @@ importers:
       '@hocuspocus/server':
         specifier: ^2.15.2
         version: 2.15.3(y-protocols@1.0.7(yjs@13.6.33))(yjs@13.6.33)
-      '@offlinemesh/shared-types':
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../../packages/shared-types
+        version: link:../../packages/contracts
       yjs:
         specifier: ^13.6.20
         version: 13.6.33
@@ -92,18 +92,18 @@ importers:
       '@codemirror/view':
         specifier: ^6.35.0
         version: 6.44.3
-      '@offlinemesh/conflict-core':
+      '@offlinemesh/conflict-engine':
         specifier: workspace:*
-        version: link:../../packages/conflict-core
-      '@offlinemesh/project-manifest':
+        version: link:../../packages/conflict-engine
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../../packages/project-manifest
-      '@offlinemesh/shared-types':
+        version: link:../../packages/contracts
+      '@offlinemesh/crdt-engine':
         specifier: workspace:*
-        version: link:../../packages/shared-types
-      '@offlinemesh/sync-client':
+        version: link:../../packages/crdt-engine
+      '@offlinemesh/offline-storage':
         specifier: workspace:*
-        version: link:../../packages/sync-client
+        version: link:../../packages/offline-storage
       codemirror:
         specifier: ^6.0.1
         version: 6.0.2
@@ -116,9 +116,6 @@ importers:
       y-codemirror.next:
         specifier: ^0.3.5
         version: 0.3.6(@codemirror/state@6.7.6)(@codemirror/view@6.44.3)(yjs@13.6.33)
-      y-indexeddb:
-        specifier: ^9.0.12
-        version: 9.0.12(yjs@13.6.33)
       yjs:
         specifier: ^13.6.20
         version: 13.6.33
@@ -139,31 +136,30 @@ importers:
         specifier: ^6.0.3
         version: 6.4.6(@types/node@22.20.8)(tsx@4.23.16)
 
-  packages/conflict-core:
+  packages/conflict-engine:
     dependencies:
-      '@offlinemesh/shared-types':
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../shared-types
+        version: link:../contracts
+      '@offlinemesh/semantic-analysis':
+        specifier: workspace:*
+        version: link:../semantic-analysis
     devDependencies:
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
 
-  packages/language-analysis:
-    dependencies:
-      '@offlinemesh/shared-types':
-        specifier: workspace:*
-        version: link:../shared-types
+  packages/contracts:
     devDependencies:
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
 
-  packages/project-manifest:
+  packages/crdt-engine:
     dependencies:
-      '@offlinemesh/shared-types':
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../shared-types
+        version: link:../contracts
       yjs:
         specifier: ^13.6.20
         version: 13.6.33
@@ -172,20 +168,30 @@ importers:
         specifier: ^5.7.2
         version: 5.9.3
 
-  packages/shared-types:
+  packages/offline-storage:
+    dependencies:
+      '@offlinemesh/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@offlinemesh/crdt-engine':
+        specifier: workspace:*
+        version: link:../crdt-engine
+      y-indexeddb:
+        specifier: ^9.0.12
+        version: 9.0.12(yjs@13.6.33)
+      yjs:
+        specifier: ^13.6.20
+        version: 13.6.33
     devDependencies:
       typescript:
         specifier: ^5.7.2
         version: 5.9.3
 
-  packages/sync-client:
+  packages/semantic-analysis:
     dependencies:
-      '@offlinemesh/shared-types':
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../shared-types
-      yjs:
-        specifier: ^13.6.20
-        version: 13.6.33
+        version: link:../contracts
     devDependencies:
       typescript:
         specifier: ^5.7.2
@@ -193,12 +199,12 @@ importers:
 
   packages/test-harness:
     dependencies:
-      '@offlinemesh/project-manifest':
+      '@offlinemesh/contracts':
         specifier: workspace:*
-        version: link:../project-manifest
-      '@offlinemesh/shared-types':
+        version: link:../contracts
+      '@offlinemesh/crdt-engine':
         specifier: workspace:*
-        version: link:../shared-types
+        version: link:../crdt-engine
       yjs:
         specifier: ^13.6.20
         version: 13.6.33

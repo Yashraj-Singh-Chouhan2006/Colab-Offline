@@ -1,5 +1,5 @@
 import React from 'react';
-import { SyncState } from '@offlinemesh/shared-types';
+import { SyncState } from '@offlinemesh/contracts';
 
 const STATE_LABELS: Record<SyncState, { text: string; tone: string }> = {
   local_saved: { text: 'Saved on this device', tone: 'neutral' },

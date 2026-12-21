@@ -1,4 +1,4 @@
-import { NoopLanguageAnalyzer } from '@offlinemesh/language-analysis';
+import { NoopLanguageAnalyzer } from '@offlinemesh/semantic-analysis';
 
 /**
  * P1 Asynchronous Analysis Worker (TRD §3.2).

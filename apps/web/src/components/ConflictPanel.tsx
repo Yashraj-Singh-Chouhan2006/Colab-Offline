@@ -1,5 +1,5 @@
 import React from 'react';
-import { ConflictRecord, ResolutionStrategy } from '@offlinemesh/shared-types';
+import { ConflictRecord, ResolutionStrategy } from '@offlinemesh/contracts';
 
 export interface ConflictPanelProps {
   conflicts: ConflictRecord[];

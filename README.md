@@ -6,7 +6,7 @@ OfflineMesh is a browser-based, local-first collaborative code editor for discon
 
 ## Core Principles
 
-- **Local-first**: Previously opened, imported, or pinned projects remain editable offline via IndexedDB (`y-indexeddb`) and a Service Worker PWA shell.
+- **Local-first**: Previously opened, imported, or pinned projects remain editable offline via IndexedDB (`@offlinemesh/offline-storage`) and a Service Worker PWA shell.
 - **No silent loss**: Clear distinction between *Saved on this device* (IndexedDB) and *Saved to team workspace* (durable server persistence).
 - **Convergence is not correctness**: CRDT convergence is data replication; code semantics, syntax validation, and conflict recovery are handled as separate layers.
 - **Stable file identities**: Every file has an immutable `fileId` independent of its mutable path, preventing rename-vs-edit data loss.
@@ -22,31 +22,30 @@ offlinemesh/
     analysis-worker/    # P1: Tree-sitter / TypeScript semantic analysis worker
     local-agent/        # P2: Optional sandboxed local execution/filesystem agent
   packages/
-    shared-types/       # Canonical types, sync-state vocabulary, room naming, API DTOs
-    project-manifest/   # Y.Doc project manifest, stable IDs, path normalization, tombstones
-    sync-client/        # Document registry, y-indexeddb persistence, Hocuspocus provider + ack
-    conflict-core/      # Conflict journal, base/local/remote snapshots, three-way diff & recovery
-    language-analysis/  # P1: Tree-sitter & TypeScript Compiler API interfaces
+    contracts/          # Canonical types, sync-state vocabulary, room naming, API DTOs
+    crdt-engine/        # Y.Doc manifest, per-file docs, document registry, sync & backoff
+    offline-storage/    # IndexedDB adapter, local persistence health, checkpoints, workspace store
+    conflict-engine/    # Three-way merge, conflict detection, conflict journal, recovery
+    semantic-analysis/  # Parsers, AST, symbols, dependency graph
     test-harness/       # Deterministic replica convergence & fault-injection test utilities
-  infra/
-    compose.yaml        # Docker Compose stack (PostgreSQL, API, Sync Server, Web)
-    docker/             # Service Dockerfiles
-    migrations/         # PostgreSQL schema migrations
+  infrastructure/
+    docker/             # Dockerfiles & Docker Compose stack (PostgreSQL, API, Sync Server, Web)
+    database/migrations/# PostgreSQL schema migrations
     observability/      # Metrics & observability configuration
+    deployment/         # Deployment configuration
   tests/
     unit/               # Vitest unit tests
     integration/        # Service integration tests
     e2e/                # Playwright browser & offline reload tests
     concurrency/        # Multi-replica arbitrary-order convergence tests
     fault-injection/    # Duplicate delivery, dropped ack, server restart tests
+    conflict/           # Conflict engine & recovery tests
   docs/
     PRD.md              # Product Requirements Document (OM-PRD-001)
     TRD.md              # Technical Requirements Document (OM-TRD-001)
     EXECUTION.md        # Execution & Implementation Plan (OM-EXEC-001)
+    developer-ownership.md # Four-developer module ownership boundaries
     adr/                # Architecture Decision Records (ADR-001 .. ADR-008)
-    architecture/       # System architecture notes
-    api/                # REST & WebSocket protocol specification
-    research/           # Research hypotheses & benchmark protocol
 ```
 
 ## Quick Start
@@ -55,12 +54,13 @@ offlinemesh/
 # 1. Install dependencies
 pnpm install
 
-# 2. Run typecheck & unit tests
+# 2. Build, typecheck & run tests
+pnpm build
 pnpm typecheck
 pnpm test
 
-# 3. Start local infrastructure (PostgreSQL)
-docker compose -f infra/compose.yaml up -d postgres
+# 3. Start local PostgreSQL
+docker compose -f infrastructure/docker/compose.yaml up -d postgres
 
 # 4. Run development servers
 pnpm dev

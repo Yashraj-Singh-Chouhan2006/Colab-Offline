@@ -1,0 +1,22 @@
+{
+  "name": "@offlinemesh/offline-storage",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@offlinemesh/contracts": "workspace:*",
+    "@offlinemesh/crdt-engine": "workspace:*",
+    "y-indexeddb": "^9.0.12",
+    "yjs": "^13.6.20"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}

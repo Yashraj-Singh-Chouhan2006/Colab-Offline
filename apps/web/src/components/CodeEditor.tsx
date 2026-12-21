@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import * as Y from 'yjs';
-import { IndexeddbPersistence } from 'y-indexeddb';
+import { getFileText } from '@offlinemesh/crdt-engine';
+import { attachIndexedDBPersistence, IndexedDBAdapterHandle } from '@offlinemesh/offline-storage';
 import { yCollab } from 'y-codemirror.next';
 import { EditorState } from '@codemirror/state';
 import { EditorView, basicSetup } from 'codemirror';
@@ -25,32 +26,27 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
-    let view: EditorView | null = null;
-    let persistence: IndexeddbPersistence | null = null;
+    const persistence: IndexedDBAdapterHandle = attachIndexedDBPersistence({
+      docName,
+      doc,
+      onSynced: onLocalPersisted,
+      onError: onLocalError,
+    });
 
-    try {
-      persistence = new IndexeddbPersistence(docName, doc);
-      persistence.on('synced', () => {
-        onLocalPersisted?.();
-      });
-    } catch (err) {
-      onLocalError?.(err);
-    }
-
-    const yText = doc.getText('content');
+    const yText = getFileText(doc);
     const state = EditorState.create({
       doc: yText.toString(),
       extensions: [basicSetup, javascript({ typescript: true }), yCollab(yText, null)],
     });
 
-    view = new EditorView({
+    const view = new EditorView({
       state,
       parent: el,
     });
 
     return () => {
-      view?.destroy();
-      void persistence?.destroy();
+      view.destroy();
+      void persistence.destroy();
     };
   }, [docName, doc, onLocalPersisted, onLocalError]);
 

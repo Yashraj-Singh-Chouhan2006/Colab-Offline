@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-offlinemesh}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-offlinemesh_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-offlinemesh}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../database/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-offlinemesh}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.api
+    environment:
+      NODE_ENV: development
+      API_PORT: 4000
+      DATABASE_URL: postgres://${POSTGRES_USER:-offlinemesh}:${POSTGRES_PASSWORD:-offlinemesh_dev_password}@postgres:5432/${POSTGRES_DB:-offlinemesh}
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  sync-server:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.sync-server
+    environment:
+      NODE_ENV: development
+      SYNC_PORT: 4001
+      DATABASE_URL: postgres://${POSTGRES_USER:-offlinemesh}:${POSTGRES_PASSWORD:-offlinemesh_dev_password}@postgres:5432/${POSTGRES_DB:-offlinemesh}
+    ports:
+      - "4001:4001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.web
+    ports:
+      - "5173:5173"
+    depends_on:
+      - api
+      - sync-server
+
+volumes:
+  pgdata:
