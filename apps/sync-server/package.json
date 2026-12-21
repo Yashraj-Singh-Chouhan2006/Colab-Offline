@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
@@ -14,10 +15,13 @@
   "dependencies": {
     "@hocuspocus/server": "^2.15.2",
     "@offlinemesh/contracts": "workspace:*",
+    "jose": "^5.9.6",
+    "pg": "^8.13.1",
     "yjs": "^13.6.20"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }
