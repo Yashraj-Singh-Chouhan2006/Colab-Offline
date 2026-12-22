@@ -356,20 +356,31 @@ export class PostgresBackendStore implements BackendStore {
     const res = await this.pool.query<{
       file_id: string;
       path: string;
+      language_id: string;
       status: 'active' | 'tombstoned' | 'collision';
       created_at: Date;
+      created_by: string | null;
       updated_at: Date;
-    }>(`SELECT file_id, path, status, created_at, updated_at FROM files WHERE project_id = $1`, [projectId]);
+      updated_by: string | null;
+      tombstoned_at: Date | null;
+      tombstoned_by: string | null;
+    }>(
+      `SELECT file_id, path, language_id, status, created_at, created_by, updated_at, updated_by, tombstoned_at, tombstoned_by
+       FROM files WHERE project_id = $1`,
+      [projectId],
+    );
     return res.rows.map((r) => ({
       fileId: r.file_id,
       path: r.path,
       kind: 'file',
-      languageId: 'typescript',
+      languageId: r.language_id,
       status: r.status,
       createdAt: r.created_at.toISOString(),
-      createdBy: '',
+      createdBy: r.created_by ?? '',
       updatedAt: r.updated_at.toISOString(),
-      updatedBy: '',
+      updatedBy: r.updated_by ?? '',
+      tombstonedAt: r.tombstoned_at?.toISOString(),
+      tombstonedBy: r.tombstoned_by ?? undefined,
     }));
   }
 
@@ -377,25 +388,33 @@ export class PostgresBackendStore implements BackendStore {
     const res = await this.pool.query<{
       file_id: string;
       path: string;
+      language_id: string;
       status: 'active' | 'tombstoned' | 'collision';
       created_at: Date;
+      created_by: string | null;
       updated_at: Date;
-    }>(`SELECT file_id, path, status, created_at, updated_at FROM files WHERE project_id = $1 AND file_id = $2`, [
-      projectId,
-      fileId,
-    ]);
+      updated_by: string | null;
+      tombstoned_at: Date | null;
+      tombstoned_by: string | null;
+    }>(
+      `SELECT file_id, path, language_id, status, created_at, created_by, updated_at, updated_by, tombstoned_at, tombstoned_by
+       FROM files WHERE project_id = $1 AND file_id = $2`,
+      [projectId, fileId],
+    );
     const r = res.rows[0];
     if (!r) return null;
     return {
       fileId: r.file_id,
       path: r.path,
       kind: 'file',
-      languageId: 'typescript',
+      languageId: r.language_id,
       status: r.status,
       createdAt: r.created_at.toISOString(),
-      createdBy: '',
+      createdBy: r.created_by ?? '',
       updatedAt: r.updated_at.toISOString(),
-      updatedBy: '',
+      updatedBy: r.updated_by ?? '',
+      tombstonedAt: r.tombstoned_at?.toISOString(),
+      tombstonedBy: r.tombstoned_by ?? undefined,
     };
   }
 
@@ -416,10 +435,10 @@ export class PostgresBackendStore implements BackendStore {
 
       const docName = `tenant/default/projects/${params.projectId}/files/${params.fileId}`;
       const res = await client.query<{ created_at: Date; updated_at: Date }>(
-        `INSERT INTO files (file_id, project_id, path, status, content_doc_name)
-         VALUES ($1, $2, $3, 'active', $4)
+        `INSERT INTO files (file_id, project_id, path, language_id, status, content_doc_name, created_by, updated_by)
+         VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)
          RETURNING created_at, updated_at`,
-        [params.fileId, params.projectId, params.path, docName],
+        [params.fileId, params.projectId, params.path, params.languageId, docName, params.actorId],
       );
       const record: FileRecord = {
         fileId: params.fileId,
@@ -457,10 +476,10 @@ export class PostgresBackendStore implements BackendStore {
       if (existingOp.rows[0]) return existingOp.rows[0].response_payload;
 
       const res = await client.query<{ created_at: Date; updated_at: Date; status: 'active' | 'tombstoned' | 'collision' }>(
-        `UPDATE files SET path = $1, updated_at = NOW()
-         WHERE project_id = $2 AND file_id = $3
+        `UPDATE files SET path = $1, language_id = $2, updated_by = $3, updated_at = NOW()
+         WHERE project_id = $4 AND file_id = $5
          RETURNING created_at, updated_at, status`,
-        [params.path, params.projectId, params.fileId],
+        [params.path, params.languageId, params.actorId, params.projectId, params.fileId],
       );
       if (!res.rows[0]) return null;
       const record: FileRecord = {
@@ -496,11 +515,11 @@ export class PostgresBackendStore implements BackendStore {
       );
       if (existingOp.rows[0]) return existingOp.rows[0].response_payload;
 
-      const res = await client.query<{ path: string; created_at: Date; updated_at: Date }>(
-        `UPDATE files SET status = 'tombstoned', updated_at = NOW()
-         WHERE project_id = $1 AND file_id = $2
-         RETURNING path, created_at, updated_at`,
-        [params.projectId, params.fileId],
+      const res = await client.query<{ path: string; language_id: string; created_at: Date; updated_at: Date }>(
+        `UPDATE files SET status = 'tombstoned', tombstoned_at = NOW(), tombstoned_by = $1, updated_by = $1, updated_at = NOW()
+         WHERE project_id = $2 AND file_id = $3
+         RETURNING path, language_id, created_at, updated_at`,
+        [params.actorId, params.projectId, params.fileId],
       );
       if (!res.rows[0]) return null;
       const now = res.rows[0].updated_at.toISOString();

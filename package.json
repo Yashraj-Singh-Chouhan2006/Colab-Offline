@@ -6,11 +6,11 @@
   "packageManager": "pnpm@10.0.0",
   "scripts": {
     "dev": "pnpm --filter \"@offlinemesh/*\" --parallel dev",
-    "build": "pnpm --filter \"@offlinemesh/*\" build",
-    "typecheck": "pnpm --filter \"@offlinemesh/*\" typecheck",
+    "build": "pnpm --filter \"@offlinemesh/*\" --loglevel error build",
+    "typecheck": "pnpm --filter \"@offlinemesh/*\" --loglevel error typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "lint": "pnpm --filter \"@offlinemesh/*\" lint"
+    "lint": "pnpm --filter \"@offlinemesh/*\" --loglevel error lint"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
@@ -18,8 +18,13 @@
     ]
   },
   "devDependencies": {
+    "@hocuspocus/provider": "^2.15.2",
+    "@types/pg": "^8.11.10",
+    "@types/ws": "^8.5.13",
+    "pg": "^8.13.1",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8",
+    "ws": "^8.18.0",
     "yjs": "^13.6.20"
   }
 }
