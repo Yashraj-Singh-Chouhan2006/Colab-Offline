@@ -14,11 +14,22 @@ interface BenchmarkCase {
   id: string;
   label: 'conflict' | 'clean';
   input: ThreeWayMergeInput;
-  /** Optional Yjs edit operations from base to simulate offline CRDT divergence */
-  yjsLocalEdit?: (text: Y.Text) => void;
-  yjsRemoteEdit?: (text: Y.Text) => void;
-  /** Simulated human recovery content for conflict cases (used to measure post-resolution buildability) */
-  expectedHumanResolution?: string;
+  /**
+   * Illustrative human resolution, kept for documentation only. It is NOT fed
+   * into any engine's output or buildability score; buildability only measures
+   * outputs an engine would auto-apply without human review.
+   */
+  referenceHumanResolution?: string;
+}
+
+interface CaseResult {
+  expectedConflict: boolean;
+  detectedConflict: boolean;
+  latencyMs: number;
+  /** True when the engine would apply its output without human review. */
+  autoApplied: boolean;
+  /** Only evaluated when autoApplied is true. */
+  buildableAfter: boolean | null;
 }
 
 interface EngineMetrics {
@@ -27,29 +38,25 @@ interface EngineMetrics {
   fp: number;
   tn: number;
   fn: number;
-  precision: number;
-  recall: number;
-  fpr: number;
-  fnr: number;
+  precision: number | null;
+  recall: number | null;
+  fpr: number | null;
+  fnr: number | null;
   avgLatencyMs: number;
-  buildSuccessRate: number;
+  autoAppliedCases: number;
+  autoMergeBuildSuccessRate: number | null;
+  unsafeAutoMergeCount: number;
 }
 
-function computeMetrics(
-  name: string,
-  results: Array<{
-    expectedConflict: boolean;
-    detectedConflict: boolean;
-    latencyMs: number;
-    buildableAfter: boolean;
-  }>,
-): EngineMetrics {
+function computeMetrics(name: string, results: CaseResult[]): EngineMetrics {
   let tp = 0;
   let fp = 0;
   let tn = 0;
   let fn = 0;
   let totalLatency = 0;
-  let buildSuccess = 0;
+  let autoAppliedCases = 0;
+  let autoMergeBuildSuccess = 0;
+  let unsafeAutoMergeCount = 0;
 
   for (const r of results) {
     if (r.expectedConflict && r.detectedConflict) tp += 1;
@@ -58,13 +65,19 @@ function computeMetrics(
     else if (r.expectedConflict && !r.detectedConflict) fn += 1;
 
     totalLatency += r.latencyMs;
-    if (r.buildableAfter) buildSuccess += 1;
+    if (r.autoApplied) {
+      autoAppliedCases += 1;
+      if (r.buildableAfter === true) autoMergeBuildSuccess += 1;
+      else unsafeAutoMergeCount += 1;
+    }
   }
 
-  const precision = tp + fp === 0 ? 1 : tp / (tp + fp);
-  const recall = tp + fn === 0 ? 1 : tp / (tp + fn);
-  const fpr = fp + tn === 0 ? 0 : fp / (fp + tn);
-  const fnr = fn + tp === 0 ? 0 : fn / (fn + tp);
+  // Undefined ratios are reported as null instead of being defaulted to a
+  // flattering 1.0 (for example precision when an engine flags nothing).
+  const precision = tp + fp === 0 ? null : tp / (tp + fp);
+  const recall = tp + fn === 0 ? null : tp / (tp + fn);
+  const fpr = fp + tn === 0 ? null : fp / (fp + tn);
+  const fnr = fn + tp === 0 ? null : fn / (fn + tp);
 
   return {
     name,
@@ -77,32 +90,179 @@ function computeMetrics(
     fpr,
     fnr,
     avgLatencyMs: totalLatency / results.length,
-    buildSuccessRate: buildSuccess / results.length,
+    autoAppliedCases,
+    autoMergeBuildSuccessRate:
+      autoAppliedCases === 0 ? null : autoMergeBuildSuccess / autoAppliedCases,
+    unsafeAutoMergeCount,
   };
 }
 
-function isCodeBuildable(
-  fileId: string,
-  filePath: string,
-  content: string,
-  projectContext?: ThreeWayMergeInput['projectContext'],
-): boolean {
-  const parsed = parseSourceFile({
-    fileId,
-    filePath,
-    language: 'typescript',
-    content,
-  });
-  if (parsed.diagnostics.length > 0) return false;
+type ProjectViewFile = {
+  fileId: string;
+  filePath: string;
+  language: string;
+  content: string;
+};
 
-  if (projectContext?.remoteFiles) {
-    const mergedFiles = projectContext.remoteFiles.map((f) =>
-      f.fileId === fileId ? { ...f, content } : f,
-    );
-    const index = analyzeProjectSemantics(mergedFiles);
-    if (index.issues.some((i) => !i.uncertain)) return false;
+/**
+ * Builds the same 3-way project view a sophisticated caller would have after
+ * reconciliation, substituting `content` (or removing the file when `null`)
+ * for the target. Non-target files are three-way merged when base/local/remote
+ * snapshots exist; if that merge itself has a text conflict we fall back to
+ * local content (documented limitation of this harness, not of an engine).
+ */
+function buildMergedProject(
+  input: ThreeWayMergeInput,
+  content: string | null,
+): ProjectViewFile[] {
+  const project = input.projectContext;
+  if (!project) {
+    return content === null
+      ? []
+      : [{ fileId: input.fileId, filePath: input.filePath, language: input.language, content }];
   }
-  return true;
+  const baseById = new Map((project.baseFiles ?? []).map((f) => [f.fileId, f]));
+  const localById = new Map((project.localFiles ?? []).map((f) => [f.fileId, f]));
+  const remoteById = new Map((project.remoteFiles ?? []).map((f) => [f.fileId, f]));
+  const ids = new Set<string>([
+    ...baseById.keys(),
+    ...localById.keys(),
+    ...remoteById.keys(),
+    input.fileId,
+  ]);
+
+  const view: ProjectViewFile[] = [];
+  for (const id of ids) {
+    if (id === input.fileId) {
+      if (content === null) continue;
+      view.push({
+        fileId: input.fileId,
+        filePath: input.filePath,
+        language: input.language,
+        content,
+      });
+      continue;
+    }
+    const base = baseById.get(id);
+    const local = localById.get(id);
+    const remote = remoteById.get(id);
+    const sample = local ?? remote ?? base;
+    if (!sample) continue;
+    let mergedContent = sample.content;
+    if (base && local && remote) {
+      const merged = performThreeWayMerge(base.content, local.content, remote.content);
+      mergedContent = merged.hasTextConflict
+        ? local.content
+        : (merged.mergedContent ?? local.content);
+    } else if (local && remote) {
+      mergedContent = local.content;
+    }
+    view.push({ ...sample, fileId: id, content: mergedContent });
+  }
+  return view;
+}
+
+function issueKey(i: {
+  kind: string;
+  fileId: string;
+  targetFileId?: string;
+  symbolName?: string;
+  message: string;
+}): string {
+  return [i.kind, i.fileId, i.targetFileId ?? '', i.symbolName ?? '', i.message].join('|');
+}
+
+/**
+ * Heuristic buildability check, deliberately documented as non-authoritative
+ * (no tsc/tsc --noEmit run): new syntax errors in the target file or new
+ * non-uncertain cross-file semantic issues in the merged project compared to
+ * the base project make the output count as unbuildable.
+ *
+ * `content === null` means the target file was deleted.
+ */
+function isCodeBuildable(input: ThreeWayMergeInput, content: string | null): boolean {
+  const target = {
+    fileId: input.fileId,
+    filePath: input.filePath,
+    language: input.language,
+    content: content ?? '',
+  };
+  if (content !== null) {
+    const parsed = parseSourceFile(target);
+    const baseParsed = parseSourceFile({ ...target, content: input.baseContent });
+    const baseDiagMessages = new Set(baseParsed.diagnostics.map((d) => d.message));
+    if (parsed.diagnostics.some((d) => !baseDiagMessages.has(d.message))) return false;
+  }
+
+  const project = input.projectContext;
+  const candidateFiles = buildMergedProject(input, content);
+  const candidateIndex = analyzeProjectSemantics(candidateFiles);
+  // Without project snapshots, relative imports cannot be resolved at all;
+  // don't count "module not found" from an isolated snippet as unbuildable.
+  const applicableIssue = (i: (typeof candidateIndex.issues)[number]): boolean => {
+    if (project) return true;
+    if (i.kind === 'broken_import' || i.kind === 'missing_export') return false;
+    if (i.kind === 'signature_mismatch' && i.targetFileId) return false;
+    return true;
+  };
+  const candidateIssues = candidateIndex.issues.filter(applicableIssue);
+  if (candidateIssues.every((i) => i.uncertain)) return true;
+
+  // Compare against the base project (target baseContent + known non-target
+  // base snapshots, falling back to remote/local for files with no base copy)
+  // so pre-existing issues do not count against auto-merged output.
+  const baseProject = new Map<string, ProjectViewFile>();
+  if (project) {
+    for (const f of project.baseFiles ?? []) baseProject.set(f.fileId, f);
+    for (const f of [...(project.remoteFiles ?? []), ...(project.localFiles ?? [])]) {
+      if (f.fileId !== input.fileId && !baseProject.has(f.fileId)) {
+        baseProject.set(f.fileId, f);
+      }
+    }
+  }
+  baseProject.set(input.fileId, { ...target, content: input.baseContent });
+  const baseIndex = analyzeProjectSemantics(Array.from(baseProject.values()));
+  const baseIssueKeys = new Set(baseIndex.issues.filter(applicableIssue).map(issueKey));
+  const newIssues = candidateIssues.filter(
+    (i) => !i.uncertain && !baseIssueKeys.has(issueKey(i)),
+  );
+  return newIssues.length === 0;
+}
+
+/**
+ * Minimal single-splice text edit from `base` to `branch` (common prefix/suffix
+ * trimmed at character level). Applying this splice to each Yjs replica models
+ * an editor making a local change rather than deleting and retyping the file.
+ */
+function minimalSplice(
+  base: string,
+  branch: string,
+): { index: number; deleteLength: number; insertText: string } | null {
+  if (base === branch) return null;
+  let prefix = 0;
+  while (prefix < base.length && prefix < branch.length && base[prefix] === branch[prefix]) {
+    prefix += 1;
+  }
+  let baseEnd = base.length;
+  let branchEnd = branch.length;
+  while (baseEnd > prefix && branchEnd > prefix && base[baseEnd - 1] === branch[branchEnd - 1]) {
+    baseEnd -= 1;
+    branchEnd -= 1;
+  }
+  return {
+    index: prefix,
+    deleteLength: baseEnd - prefix,
+    insertText: branch.slice(prefix, branchEnd),
+  };
+}
+
+function applySplice(doc: Y.Doc, splice: ReturnType<typeof minimalSplice>): void {
+  if (!splice) return;
+  const text = doc.getText('content');
+  doc.transact(() => {
+    if (splice.deleteLength > 0) text.delete(splice.index, splice.deleteLength);
+    if (splice.insertText.length > 0) text.insert(splice.index, splice.insertText);
+  });
 }
 
 const BENCHMARK_CORPUS: BenchmarkCase[] = [
@@ -131,7 +291,7 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
       localContent: 'export function tax(x: number) {\n  return x * 0.15;\n}',
       remoteContent: 'export function tax(x: number) {\n  return x * 0.2;\n}',
     },
-    expectedHumanResolution: 'export function tax(x: number) {\n  return x * 0.15;\n}',
+    referenceHumanResolution: 'export function tax(x: number) {\n  return x * 0.15;\n}',
   },
   {
     id: 'C3-rename-vs-caller-same-file',
@@ -157,7 +317,7 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
         'export function out2() { return fmt(2) + "!"; }',
       ].join('\n'),
     },
-    expectedHumanResolution: [
+    referenceHumanResolution: [
       'function formatValue(v: number): string { return String(v); }',
       'export function out1() { return formatValue(1); }',
       'export function out2() { return formatValue(2) + "!"; }',
@@ -184,7 +344,7 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
         ],
       },
     },
-    expectedHumanResolution: 'export function fetchUser(id: string) { return id; }',
+    referenceHumanResolution: 'export function fetchUser(id: string) { return id; }',
   },
   {
     id: 'C5-signature-vs-caller-arity',
@@ -222,7 +382,7 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
         '}',
       ].join('\n'),
     },
-    expectedHumanResolution: [
+    referenceHumanResolution: [
       'export function greet(name: string, greeting: string): string {',
       '  return `${greeting} ${name}`;',
       '}',
@@ -257,7 +417,7 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
       localContent: 'export class Store {\n  get(k: string, fallback: string): string { return k || fallback; }\n}',
       remoteContent: 'export class Store {\n  get(k: number): number { return k; }\n}',
     },
-    expectedHumanResolution: 'export class Store {\n  get(k: string, fallback = ""): string { return k || fallback; }\n}',
+    referenceHumanResolution: 'export class Store {\n  get(k: string, fallback = ""): string { return k || fallback; }\n}',
   },
   {
     id: 'C8-delete-vs-edit',
@@ -272,7 +432,7 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
       remoteContent: '',
       remoteDeleted: true,
     },
-    expectedHumanResolution: 'export const legacy = false;',
+    referenceHumanResolution: 'export const legacy = false;',
   },
   {
     id: 'C9-invalid-intermediate-syntax',
@@ -286,7 +446,7 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
       localContent: 'export const n = (((;',
       remoteContent: 'export const n = 1;',
     },
-    expectedHumanResolution: 'export const n = 1;',
+    referenceHumanResolution: 'export const n = 1;',
   },
   {
     id: 'C10-non-overlapping-insertions',
@@ -329,33 +489,19 @@ const BENCHMARK_CORPUS: BenchmarkCase[] = [
   },
 ];
 
-describe('Phase 4: Reproducible Benchmark Comparison (Git-3Way vs Text-CRDT vs ConflictEngine)', () => {
-  it('measures precision, recall, FPR, FNR, latency, and post-resolution buildability', () => {
-    const gitResults: Array<{
-      expectedConflict: boolean;
-      detectedConflict: boolean;
-      latencyMs: number;
-      buildableAfter: boolean;
-    }> = [];
-
-    const crdtResults: Array<{
-      expectedConflict: boolean;
-      detectedConflict: boolean;
-      latencyMs: number;
-      buildableAfter: boolean;
-    }> = [];
-
-    const engineResults: Array<{
-      expectedConflict: boolean;
-      detectedConflict: boolean;
-      latencyMs: number;
-      buildableAfter: boolean;
-    }> = [];
+describe('Phase 4: Reproducible Benchmark Comparison (text 3-way vs Yjs CRDT vs Conflict Engine)', () => {
+  it('measures precision, recall, FPR, FNR, and buildability of auto-applied output only', () => {
+    const gitResults: CaseResult[] = [];
+    const crdtResults: CaseResult[] = [];
+    const engineResults: CaseResult[] = [];
 
     for (const tc of BENCHMARK_CORPUS) {
       const expectedConflict = tc.label === 'conflict';
 
-      // A. Git-style text-only three-way merge (no semantic awareness, no delete-vs-edit flag handling)
+      // A. Text-only three-way merge via this package's line merger (a
+      // stand-in for Git's text merge, NOT an actual `git merge-file` run; it
+      // has no semantic awareness and no delete-vs-edit flag handling).
+      // It auto-applies only when the text merge reports no overlap.
       const t0Git = performance.now();
       const gitMerge = performThreeWayMerge(
         tc.input.baseContent,
@@ -364,22 +510,21 @@ describe('Phase 4: Reproducible Benchmark Comparison (Git-3Way vs Text-CRDT vs C
       );
       const gitLatency = performance.now() - t0Git;
       const gitDetected = gitMerge.hasTextConflict;
-      const gitOutput = gitDetected
-        ? (tc.expectedHumanResolution ?? tc.input.localContent)
+      const gitOutput = gitMerge.hasTextConflict
+        ? null
         : (gitMerge.mergedContent ?? tc.input.localContent);
       gitResults.push({
         expectedConflict,
         detectedConflict: gitDetected,
         latencyMs: gitLatency,
-        buildableAfter: isCodeBuildable(
-          tc.input.fileId,
-          tc.input.filePath,
-          gitOutput,
-          tc.input.projectContext,
-        ),
+        autoApplied: !gitMerge.hasTextConflict,
+        buildableAfter:
+          gitOutput === null ? null : isCodeBuildable(tc.input, gitOutput),
       });
 
-      // B. Text-only CRDT (Yjs Y.Doc converging without conflict detection)
+      // B. Text-only CRDT (Yjs Y.Doc converging without conflict detection).
+      // Each replica applies a minimal splice from the base text (modelling an
+      // editor's local change) instead of deleting and retyping the whole file.
       const t0Crdt = performance.now();
       const docA = new Y.Doc();
       docA.getText('content').insert(0, tc.input.baseContent);
@@ -388,70 +533,77 @@ describe('Phase 4: Reproducible Benchmark Comparison (Git-3Way vs Text-CRDT vs C
       const docB = new Y.Doc();
       Y.applyUpdate(docB, baseUpdate);
 
-      // Simulate naive text replacement on divergence
-      docA.transact(() => {
-        const t = docA.getText('content');
-        t.delete(0, t.length);
-        t.insert(0, tc.input.localContent);
-      });
-      docB.transact(() => {
-        const t = docB.getText('content');
-        t.delete(0, t.length);
-        t.insert(0, tc.input.remoteContent);
-      });
+      applySplice(docA, minimalSplice(tc.input.baseContent, tc.input.localContent));
+      applySplice(docB, minimalSplice(tc.input.baseContent, tc.input.remoteContent));
       Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB));
       const crdtMerged = docA.getText('content').toString();
       const crdtLatency = performance.now() - t0Crdt;
 
-      // CRDT never raises a conflict flag on its own
+      // CRDTs converge without raising a conflict flag; visible when they
+      // produce an output, but auto-applied in the sense that no review gate
+      // exists. A deleted branch is represented as empty text here.
       crdtResults.push({
         expectedConflict,
         detectedConflict: false,
         latencyMs: crdtLatency,
-        buildableAfter: isCodeBuildable(
-          tc.input.fileId,
-          tc.input.filePath,
-          crdtMerged,
-          tc.input.projectContext,
-        ),
+        autoApplied: true,
+        buildableAfter: isCodeBuildable(tc.input, crdtMerged),
       });
 
-      // C. OfflineMesh Conflict-Analysis Engine
+      // C. OfflineMesh Conflict-Analysis Engine. Output is auto-applied only
+      // when the engine says no conflict AND canAutoMerge (confirmed conflicts
+      // and possible semantic risks both require review). Buildability is
+      // measured only for that auto-applied output; human resolutions are
+      // never substituted to inflate this score.
       const t0Eng = performance.now();
       const report = analyzeThreeWayMerge(tc.input);
       const engLatency = performance.now() - t0Eng;
-      const engOutput = report.hasConflict
-        ? (tc.expectedHumanResolution ?? report.localContent)
-        : (report.suggestedMergedContent ?? report.localContent);
+      const engAutoApplied = !report.hasConflict && report.canAutoMerge;
+      const engOutput = engAutoApplied
+        ? report.suggestedDeletion
+          ? null
+          : (report.suggestedMergedContent ?? report.localContent)
+        : undefined;
 
       engineResults.push({
         expectedConflict,
         detectedConflict: report.hasConflict,
         latencyMs: engLatency,
-        buildableAfter: isCodeBuildable(
-          tc.input.fileId,
-          tc.input.filePath,
-          engOutput,
-          tc.input.projectContext,
-        ),
+        autoApplied: engAutoApplied,
+        buildableAfter: engOutput === undefined ? null : isCodeBuildable(tc.input, engOutput),
       });
     }
 
-    const metricsA = computeMetrics('A. Git-style 3-way merge', gitResults);
+    const metricsA = computeMetrics('A. Text-only 3-way merge (local stand-in)', gitResults);
     const metricsB = computeMetrics('B. Text-only CRDT (Yjs)', crdtResults);
     const metricsC = computeMetrics('C. OfflineMesh Conflict Engine', engineResults);
 
-    // Log benchmark table for reproducible reporting
+    // Log benchmark table for reproducible reporting (latency is noisy and
+    // micro-benchmark-only; treat these numbers as non-authoritative).
     console.table([metricsA, metricsB, metricsC]);
 
-    // C must achieve higher recall than both A and B, and 0 false negatives / 0 false positives on this corpus
+    // Corpus expectations: C flags every labelled conflict and no clean case.
     expect(metricsC.recall).toBe(1);
     expect(metricsC.precision).toBe(1);
     expect(metricsC.fpr).toBe(0);
     expect(metricsC.fnr).toBe(0);
-    expect(metricsC.buildSuccessRate).toBe(1);
-    expect(metricsC.recall).toBeGreaterThan(metricsA.recall);
-    expect(metricsC.recall).toBeGreaterThan(metricsB.recall);
-    expect(metricsC.buildSuccessRate).toBeGreaterThan(metricsB.buildSuccessRate);
+    // C only auto-applies clean cases, and all of those are buildable.
+    expect(metricsC.autoAppliedCases).toBe(5);
+    expect(metricsC.autoMergeBuildSuccessRate).toBe(1);
+    expect(metricsC.unsafeAutoMergeCount).toBe(0);
+    // B never flags conflicts and auto-applies everything, including broken
+    // merges (e.g. the syntax-error case and delete-vs-edit).
+    expect(metricsB.recall).toBe(0);
+    expect(metricsB.precision).toBeNull();
+    expect(metricsB.unsafeAutoMergeCount).toBeGreaterThan(0);
+    expect(metricsB.autoMergeBuildSuccessRate).toBeLessThan(1);
+    // A misses semantic-only conflicts that text merge cannot see (and has no
+    // delete-vs-edit flag handling), so its recall is below C's, and some of
+    // its auto-applied outputs fail the buildability check.
+    expect(metricsA.recall).not.toBeNull();
+    expect(metricsC.recall!).toBeGreaterThan(metricsA.recall!);
+    expect(metricsA.autoAppliedCases).toBe(8);
+    expect(metricsA.unsafeAutoMergeCount).toBeGreaterThan(0);
+    expect(metricsA.autoMergeBuildSuccessRate!).toBeLessThan(1);
   });
 });
