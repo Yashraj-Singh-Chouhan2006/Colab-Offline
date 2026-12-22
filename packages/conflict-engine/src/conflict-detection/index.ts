@@ -20,14 +20,16 @@ import {
   DiffHunk,
   LineRange,
   computeChangedLineRange,
+  computeLineDiffHunks,
   performThreeWayMerge,
   rangesOverlap,
 } from '../three-way-merge/index.js';
 import { RECOVERY_OPTIONS, ResolutionOption } from '../recovery/index.js';
 
-export const DETECTOR_VERSION = '1.0.0';
+export const DETECTOR_VERSION = '1.1.0';
 
 export type ConflictSeverity = 'none' | 'info' | 'warning' | 'error' | 'critical';
+export type RiskClassification = 'clean' | 'possible_semantic_risk' | 'confirmed_conflict';
 
 export interface CrdtRevisionMetadata {
   baseCheckpointId?: CheckpointId;
@@ -88,6 +90,11 @@ export interface ConflictReport {
   filePath: string;
   language: string;
   hasConflict: boolean;
+  /**
+   * Distinguishes deterministic conflicts from heuristic possible semantic risks
+   * that require human review but do not by themselves prove a broken merge.
+   */
+  riskClassification: RiskClassification;
   conflictKind: ConflictClass | 'none';
   severity: ConflictSeverity;
   resolutionStatus: ConflictStatus;
@@ -95,10 +102,13 @@ export interface ConflictReport {
   localContent: string;
   remoteContent: string;
   suggestedMergedContent?: string;
+  /** True when the only safe resolution is accepting a file deletion (one branch deleted, other unchanged). */
+  suggestedDeletion: boolean;
   canAutoMerge: boolean;
   localDiffs: DiffHunk[];
   remoteDiffs: DiffHunk[];
   affectedRanges: AffectedCodeRange[];
+  affectedSymbols: string[];
   semanticFindings: SemanticConflictFinding[];
   crossFileImpacts: CrossFileImpact[];
   explanation: string;
@@ -169,6 +179,7 @@ export function classifyFileEditConflict(
 function buildCrossFileImpacts(
   input: ThreeWayMergeInput,
   candidateContent: string | null,
+  forceUncertain = false,
 ): CrossFileImpact[] {
   const impacts: CrossFileImpact[] = [];
   if (!input.projectContext) return impacts;
@@ -206,7 +217,7 @@ function buildCrossFileImpacts(
         line: issue.line,
         kind: issue.kind,
         message: issue.message,
-        uncertain: issue.uncertain,
+        uncertain: issue.uncertain || forceUncertain,
       });
     }
   }
@@ -231,16 +242,19 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
       filePath: input.filePath,
       language: input.language,
       hasConflict: true,
+      riskClassification: 'confirmed_conflict',
       conflictKind: 'text_overlap',
       severity: 'warning',
       resolutionStatus: 'detected',
       baseContent: input.baseContent,
       localContent: input.localContent,
       remoteContent: input.remoteContent,
+      suggestedDeletion: false,
       canAutoMerge: false,
       localDiffs: [],
       remoteDiffs: [],
       affectedRanges: [],
+      affectedSymbols: [],
       semanticFindings: [],
       crossFileImpacts: [],
       explanation:
@@ -256,13 +270,126 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
     };
   }
 
-  // Handle delete-vs-edit conflicts explicitly
+  // Handle delete-vs-edit / agreed-deletion cases explicitly
+  const localDeleted = Boolean(input.localDeleted);
+  const remoteDeleted = Boolean(input.remoteDeleted);
   const localEdited = input.localContent !== input.baseContent;
   const remoteEdited = input.remoteContent !== input.baseContent;
-  if ((input.localDeleted && remoteEdited) || (input.remoteDeleted && localEdited)) {
-    const deletedBranch = input.localDeleted ? 'local' : 'remote';
-    const editedBranch = input.localDeleted ? 'remote' : 'local';
-    const diffs = input.localDeleted
+
+  const isCrossFileBreakage = (impacts: CrossFileImpact[]) =>
+    impacts.some(
+      (c) =>
+        !c.uncertain &&
+        (c.kind === 'broken_import' ||
+          c.kind === 'missing_export' ||
+          c.kind === 'signature_mismatch'),
+    );
+
+  if (localDeleted && remoteDeleted) {
+    const deletedDiffs = computeLineDiffHunks(input.baseContent, '');
+    const crossFileImpacts = buildCrossFileImpacts(input, null);
+    const crossFileBreakage = isCrossFileBreakage(crossFileImpacts);
+    return {
+      conflictId,
+      projectId: input.projectId,
+      fileId: input.fileId,
+      filePath: input.filePath,
+      language: input.language,
+      hasConflict: crossFileBreakage,
+      riskClassification: crossFileBreakage ? 'confirmed_conflict' : 'clean',
+      conflictKind: crossFileBreakage ? 'semantic_cross_file' : 'none',
+      severity: crossFileBreakage ? 'error' : 'none',
+      resolutionStatus: crossFileBreakage ? 'detected' : 'resolved',
+      baseContent: input.baseContent,
+      localContent: input.localContent,
+      remoteContent: input.remoteContent,
+      suggestedDeletion: !crossFileBreakage,
+      canAutoMerge: !crossFileBreakage,
+      localDiffs: deletedDiffs,
+      remoteDiffs: deletedDiffs,
+      affectedRanges: deletedDiffs.map((h) => ({
+        source: 'overlap',
+        startLine: h.baseStartLine,
+        endLine: Math.max(h.baseStartLine, h.baseEndLine),
+        kind: h.kind,
+        description: `Both branches deleted "${input.filePath}".`,
+      })),
+      affectedSymbols: [],
+      semanticFindings: [],
+      crossFileImpacts,
+      explanation: crossFileBreakage
+        ? `Both branches deleted "${input.filePath}", but other project files still reference it or its exports.`
+        : `Both local and remote deleted "${input.filePath}"; the deletion is consistent and does not discard unique work.`,
+      evidence: [
+        'localDeleted=true',
+        'remoteDeleted=true',
+        ...crossFileImpacts.map((c) => c.message),
+      ],
+      resolutionOptions: RECOVERY_OPTIONS,
+      detectorVersion: DETECTOR_VERSION,
+      uncertain: false,
+      limitations,
+      revisionMetadata: input.revisionMetadata,
+    };
+  }
+
+  if (
+    (localDeleted && !remoteDeleted && !remoteEdited) ||
+    (remoteDeleted && !localDeleted && !localEdited)
+  ) {
+    const deletedBranch = localDeleted ? 'local' : 'remote';
+    const keptBranch = localDeleted ? 'remote' : 'local';
+    const deletedDiffs = computeLineDiffHunks(input.baseContent, '');
+    const crossFileImpacts = buildCrossFileImpacts(input, null);
+    const crossFileBreakage = isCrossFileBreakage(crossFileImpacts);
+    return {
+      conflictId,
+      projectId: input.projectId,
+      fileId: input.fileId,
+      filePath: input.filePath,
+      language: input.language,
+      hasConflict: crossFileBreakage,
+      riskClassification: crossFileBreakage ? 'confirmed_conflict' : 'clean',
+      conflictKind: crossFileBreakage ? 'semantic_cross_file' : 'none',
+      severity: crossFileBreakage ? 'error' : 'none',
+      resolutionStatus: crossFileBreakage ? 'detected' : 'resolved',
+      baseContent: input.baseContent,
+      localContent: input.localContent,
+      remoteContent: input.remoteContent,
+      suggestedDeletion: !crossFileBreakage,
+      canAutoMerge: !crossFileBreakage,
+      localDiffs: localDeleted ? deletedDiffs : [],
+      remoteDiffs: remoteDeleted ? deletedDiffs : [],
+      affectedRanges: deletedDiffs.map((h) => ({
+        source: deletedBranch,
+        startLine: h.baseStartLine,
+        endLine: Math.max(h.baseStartLine, h.baseEndLine),
+        kind: h.kind,
+        description: `${deletedBranch} deleted lines ${h.baseStartLine}-${Math.max(h.baseStartLine, h.baseEndLine)}; ${keptBranch} left the file unchanged.`,
+      })),
+      affectedSymbols: [],
+      semanticFindings: [],
+      crossFileImpacts,
+      explanation: crossFileBreakage
+        ? `"${input.filePath}" was deleted in ${deletedBranch} while unchanged in ${keptBranch}, but remaining project files still depend on it.`
+        : `"${input.filePath}" was deleted in ${deletedBranch} and left unchanged in ${keptBranch}; the deletion can be accepted without conflicting edits.`,
+      evidence: [
+        `${deletedBranch}Deleted=true`,
+        `${keptBranch}Modified=false`,
+        ...crossFileImpacts.map((c) => c.message),
+      ],
+      resolutionOptions: RECOVERY_OPTIONS,
+      detectorVersion: DETECTOR_VERSION,
+      uncertain: false,
+      limitations,
+      revisionMetadata: input.revisionMetadata,
+    };
+  }
+
+  if ((localDeleted && remoteEdited) || (remoteDeleted && localEdited)) {
+    const deletedBranch = localDeleted ? 'local' : 'remote';
+    const editedBranch = localDeleted ? 'remote' : 'local';
+    const diffs = localDeleted
       ? performThreeWayMerge(input.baseContent, input.baseContent, input.remoteContent).remoteHunks
       : performThreeWayMerge(input.baseContent, input.localContent, input.baseContent).localHunks;
 
@@ -275,12 +402,14 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
       filePath: input.filePath,
       language: input.language,
       hasConflict: true,
+      riskClassification: 'confirmed_conflict',
       conflictKind: 'delete_vs_edit',
       severity: 'critical',
       resolutionStatus: 'detected',
       baseContent: input.baseContent,
       localContent: input.localContent,
       remoteContent: input.remoteContent,
+      suggestedDeletion: false,
       canAutoMerge: false,
       localDiffs: input.localDeleted ? [] : diffs,
       remoteDiffs: input.remoteDeleted ? [] : diffs,
@@ -291,6 +420,7 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
         kind: h.kind,
         description: `${editedBranch} ${h.kind} at lines ${h.baseStartLine}-${Math.max(h.baseStartLine, h.baseEndLine)} while ${deletedBranch} deleted the file.`,
       })),
+      affectedSymbols: [],
       semanticFindings: [
         {
           kind: 'delete_vs_modify',
@@ -298,6 +428,7 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
           message: `File "${input.filePath}" was deleted in ${deletedBranch} while modified in ${editedBranch}.`,
           affectedLines: diffs.map((h) => h.baseStartLine),
           uncertain: false,
+          confirmed: true,
         },
       ],
       crossFileImpacts,
@@ -358,6 +489,14 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
       `Language "${input.language}" is not supported for AST/semantic analysis; only line-level three-way merge was performed.`,
     );
   }
+  if (input.projectContext) {
+    limitations.push(
+      'Cross-file impact analysis uses local snapshots for non-target files when present (otherwise remote snapshots); it does not three-way merge other files.',
+    );
+  }
+  limitations.push(
+    'Semantic findings are static TypeScript Compiler API heuristics without full project type-checking; they identify risks and do not guarantee runtime correctness.',
+  );
 
   const baseAst = parseSourceFile({
     fileId: input.fileId,
@@ -403,6 +542,7 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
         message: `Merged result has syntax error at line ${diag.line}: ${diag.message}`,
         affectedLines: [diag.line],
         uncertain: false,
+        confirmed: true,
       });
     }
   }
@@ -419,20 +559,28 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
     }
   }
 
-  // Cross-file dependency & symbol impact analysis
+  // Cross-file dependency & symbol impact analysis. When no merged candidate exists,
+  // impacts computed from the local fallback are explicitly marked uncertain.
   const crossFileImpacts = buildCrossFileImpacts(
     input,
     mergeResult.mergedContent ?? input.localContent,
+    mergeResult.mergedContent === null,
   );
 
   // Determine overall conflict classification & safety
   const hasBlockingSemanticError = semanticFindings.some(
     (f) => f.severity === 'error' && !f.uncertain,
   );
+  const hasSemanticRisk = semanticFindings.some(
+    (f) => !f.confirmed && f.severity === 'warning',
+  );
   const hasCrossFileBreakage = crossFileImpacts.some(
     (c) => !c.uncertain && (c.kind === 'broken_import' || c.kind === 'missing_export' || c.kind === 'signature_mismatch'),
   );
-  const uncertain = !supported || semanticFindings.some((f) => f.uncertain);
+  const uncertain =
+    !supported ||
+    semanticFindings.some((f) => f.uncertain) ||
+    crossFileImpacts.some((c) => c.uncertain);
 
   const hasConflict =
     mergeResult.hasTextConflict ||
@@ -440,10 +588,20 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
     hasCrossFileBreakage ||
     mergedHasSyntaxErrors;
 
-  const canAutoMerge =
-    !hasConflict &&
+  const riskClassification: RiskClassification = hasConflict
+    ? 'confirmed_conflict'
+    : hasSemanticRisk
+      ? 'possible_semantic_risk'
+      : 'clean';
+
+  const canProvideTextMerge =
+    !mergeResult.hasTextConflict &&
     mergeResult.mergedContent !== null &&
+    !hasBlockingSemanticError &&
+    !hasCrossFileBreakage &&
     !mergedHasSyntaxErrors;
+
+  const canAutoMerge = canProvideTextMerge && !hasSemanticRisk;
 
   let conflictKind: ConflictClass | 'none' = 'none';
   if (mergeResult.hasTextConflict) {
@@ -459,11 +617,30 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
   let severity: ConflictSeverity = 'none';
   if (mergeResult.hasTextConflict || hasBlockingSemanticError || hasCrossFileBreakage) {
     severity = 'error';
-  } else if (semanticFindings.some((f) => f.severity === 'warning')) {
+  } else if (hasSemanticRisk) {
     severity = 'warning';
   } else if (conflictKind === 'non_overlap_same_file') {
     severity = 'info';
   }
+
+  // Collect affected symbols from semantic findings, cross-file impacts, and AST diffs.
+  const affectedSymbolSet = new Set<string>();
+  for (const f of semanticFindings) {
+    if (f.symbolName) affectedSymbolSet.add(f.symbolName);
+  }
+  for (const c of crossFileImpacts) {
+    if (c.symbolName) affectedSymbolSet.add(c.symbolName);
+  }
+  for (const diff of [semanticThreeWay.localDiff, semanticThreeWay.remoteDiff]) {
+    for (const d of diff.changedDeclarations) affectedSymbolSet.add(d.name);
+    for (const d of diff.addedDeclarations) affectedSymbolSet.add(d.name);
+    for (const d of diff.removedDeclarations) affectedSymbolSet.add(d.name);
+    for (const r of diff.renamedSymbols) {
+      affectedSymbolSet.add(r.oldName);
+      affectedSymbolSet.add(r.newName);
+    }
+  }
+  const affectedSymbols = Array.from(affectedSymbolSet).sort();
 
   const evidence: string[] = [];
   for (const ov of mergeResult.overlappingConflicts) evidence.push(ov.reason);
@@ -471,7 +648,12 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
   for (const cf of crossFileImpacts) evidence.push(cf.message);
 
   let explanation: string;
-  if (!hasConflict) {
+  if (!hasConflict && hasSemanticRisk) {
+    const riskMessages = semanticFindings
+      .filter((f) => !f.confirmed && f.severity === 'warning')
+      .map((f) => f.message);
+    explanation = `No confirmed conflict in "${input.filePath}", but possible semantic risk(s) require review: ${riskMessages.join(' ')} The text merge is provided only as a draft and is not auto-applied.`;
+  } else if (!hasConflict) {
     if (mergeResult.localHunks.length === 0 && mergeResult.remoteHunks.length === 0) {
       explanation = 'No changes detected between base, local, and remote revisions.';
     } else if (conflictKind === 'non_overlap_same_file') {
@@ -501,17 +683,22 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
     filePath: input.filePath,
     language: input.language,
     hasConflict,
+    riskClassification,
     conflictKind,
     severity,
-    resolutionStatus: hasConflict ? 'detected' : 'resolved',
+    resolutionStatus: hasConflict ? 'detected' : hasSemanticRisk ? 'under_review' : 'resolved',
     baseContent: input.baseContent,
     localContent: input.localContent,
     remoteContent: input.remoteContent,
-    suggestedMergedContent: canAutoMerge ? (mergeResult.mergedContent ?? undefined) : undefined,
+    suggestedMergedContent: canProvideTextMerge
+      ? (mergeResult.mergedContent ?? undefined)
+      : undefined,
+    suggestedDeletion: false,
     canAutoMerge,
     localDiffs: mergeResult.localHunks,
     remoteDiffs: mergeResult.remoteHunks,
     affectedRanges,
+    affectedSymbols,
     semanticFindings,
     crossFileImpacts,
     explanation,

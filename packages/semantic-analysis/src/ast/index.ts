@@ -34,6 +34,8 @@ export interface MemberSignatureInfo {
   signature: string;
   startLine: number;
   endLine: number;
+  /** Deterministic hash of the full member source text (signature + body). */
+  contentHash?: string;
 }
 
 export type DeclarationKind =
@@ -56,6 +58,8 @@ export interface DeclarationInfo {
   returnType?: string;
   members?: MemberSignatureInfo[];
   initializerKind?: string;
+  /** Deterministic hash of the full declaration source text (signature + body/initializer). */
+  contentHash?: string;
 }
 
 export interface ImportInfo {
@@ -167,6 +171,20 @@ function formatParamSignature(params: ParameterInfo[]): string {
     .join(', ');
 }
 
+/**
+ * Deterministic FNV-1a 32-bit hash used to compare declaration contents without
+ * retaining duplicate source text in every AST summary.
+ */
+function hashContent(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
 function getLineSpan(node: ts.Node, sourceFile: ts.SourceFile): { startLine: number; endLine: number } {
   const start = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
   const end = sourceFile.getLineAndCharacterOfPosition(node.getEnd());
@@ -184,6 +202,7 @@ function extractClassMembers(
 
   for (const member of classNode.members) {
     const span = getLineSpan(member, sourceFile);
+    const contentHash = hashContent(member.getText(sourceFile));
     const modifiers = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined;
     const isStatic = Boolean(modifiers?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword));
     let visibility: MemberSignatureInfo['visibility'];
@@ -200,6 +219,7 @@ function extractClassMembers(
         isStatic: false,
         parameters: params,
         signature: `constructor(${formatParamSignature(params)})`,
+        contentHash,
         ...span,
       });
     } else if (ts.isMethodDeclaration(member)) {
@@ -214,6 +234,7 @@ function extractClassMembers(
         parameters: params,
         returnType,
         signature: `${isStatic ? 'static ' : ''}${name}(${formatParamSignature(params)})${returnType ? `: ${returnType}` : ''}`,
+        contentHash,
         ...span,
       });
     } else if (ts.isPropertyDeclaration(member)) {
@@ -226,6 +247,7 @@ function extractClassMembers(
         isStatic,
         returnType: typeAnn,
         signature: `${isStatic ? 'static ' : ''}${name}${member.questionToken ? '?' : ''}${typeAnn ? `: ${typeAnn}` : ''}`,
+        contentHash,
         ...span,
       });
     } else if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) {
@@ -241,6 +263,7 @@ function extractClassMembers(
         parameters: params,
         returnType,
         signature: `${kind === 'getter' ? 'get ' : 'set '}${name}(${formatParamSignature(params)})${returnType ? `: ${returnType}` : ''}`,
+        contentHash,
         ...span,
       });
     }
@@ -420,6 +443,7 @@ export function parseSourceFile(params: {
         parameters: params,
         returnType,
         signature,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -449,6 +473,7 @@ export function parseSourceFile(params: {
         isDefaultExport,
         members,
         signature,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -501,6 +526,7 @@ export function parseSourceFile(params: {
           returnType,
           initializerKind,
           signature,
+          contentHash: hashContent(decl.getText(sourceFile)),
           ...span,
         });
         if (exported) {
@@ -523,6 +549,7 @@ export function parseSourceFile(params: {
         exported,
         isDefaultExport: false,
         signature: `interface ${name}`,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -538,6 +565,7 @@ export function parseSourceFile(params: {
         exported,
         isDefaultExport: false,
         signature: `type ${name} = ${stmt.type.getText(sourceFile)}`,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -553,6 +581,7 @@ export function parseSourceFile(params: {
         exported,
         isDefaultExport: false,
         signature: `enum ${name}`,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {

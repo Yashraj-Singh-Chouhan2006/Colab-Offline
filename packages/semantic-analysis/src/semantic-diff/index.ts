@@ -19,6 +19,17 @@ export interface SignatureChange {
   endLine: number;
 }
 
+export interface DeclarationChange {
+  name: string;
+  kind: DeclarationInfo['kind'];
+  branch: 'local' | 'remote';
+  startLine: number;
+  endLine: number;
+  signatureChanged: boolean;
+  /** True when the declaration signature or body/initializer text changed. */
+  contentChanged: boolean;
+}
+
 export interface ImportChange {
   moduleSpecifier: string;
   changeType: 'added' | 'removed' | 'modified';
@@ -30,6 +41,7 @@ export interface ImportChange {
 export interface SemanticConflictFinding {
   kind:
     | 'concurrent_declaration_edit'
+    | 'concurrent_symbol_edit'
     | 'signature_vs_caller'
     | 'rename_vs_caller'
     | 'delete_vs_modify'
@@ -42,16 +54,40 @@ export interface SemanticConflictFinding {
   symbolName?: string;
   affectedLines: number[];
   uncertain: boolean;
+  /**
+   * True for deterministic AST/parser-confirmed findings.
+   * False for heuristic possible-semantic-risk advisories that require human review.
+   */
+  confirmed: boolean;
 }
 
 export interface TwoWaySemanticDiff {
   addedDeclarations: DeclarationInfo[];
   removedDeclarations: DeclarationInfo[];
+  changedDeclarations: DeclarationChange[];
   renamedSymbols: RenamedSymbol[];
   signatureChanges: SignatureChange[];
   importChanges: ImportChange[];
   removedExports: string[];
   addedExports: string[];
+}
+
+function sameDeclarationContent(a: DeclarationInfo, b: DeclarationInfo): boolean {
+  if (a.signature !== b.signature) return false;
+  if (a.contentHash !== undefined && b.contentHash !== undefined) {
+    return a.contentHash === b.contentHash;
+  }
+  return true;
+}
+
+function importBindingSignature(imp: ImportInfo): string {
+  return JSON.stringify({
+    namedImports: imp.namedImports,
+    defaultImport: imp.defaultImport ?? null,
+    namespaceImport: imp.namespaceImport ?? null,
+    isTypeOnly: imp.isTypeOnly,
+    isSideEffectOnly: imp.isSideEffectOnly,
+  });
 }
 
 function diffBranchDeclarations(
@@ -67,13 +103,30 @@ function diffBranchDeclarations(
 
   const addedDeclarations: DeclarationInfo[] = [];
   const removedDeclarations: DeclarationInfo[] = [];
+  const changedDeclarations: DeclarationChange[] = [];
   const signatureChanges: SignatureChange[] = [];
 
   for (const d of candidate.declarations) {
     const prev = baseByName.get(d.name);
     if (!prev) {
       addedDeclarations.push(d);
-    } else if (prev.signature !== d.signature) {
+      continue;
+    }
+
+    const signatureChanged = prev.signature !== d.signature;
+    const contentChanged = !sameDeclarationContent(prev, d);
+    if (signatureChanged || contentChanged) {
+      changedDeclarations.push({
+        name: d.name,
+        kind: d.kind,
+        branch,
+        startLine: d.startLine,
+        endLine: d.endLine,
+        signatureChanged,
+        contentChanged,
+      });
+    }
+    if (signatureChanged) {
       signatureChanges.push({
         name: d.name,
         kind: d.kind,
@@ -134,11 +187,7 @@ function diffBranchDeclarations(
         startLine: imp.startLine,
         endLine: imp.endLine,
       });
-    } else if (
-      JSON.stringify(prev.namedImports) !== JSON.stringify(imp.namedImports) ||
-      prev.defaultImport !== imp.defaultImport ||
-      prev.namespaceImport !== imp.namespaceImport
-    ) {
+    } else if (importBindingSignature(prev) !== importBindingSignature(imp)) {
       importChanges.push({
         moduleSpecifier: spec,
         changeType: 'modified',
@@ -168,6 +217,7 @@ function diffBranchDeclarations(
   return {
     addedDeclarations,
     removedDeclarations,
+    changedDeclarations,
     renamedSymbols,
     signatureChanges,
     importChanges,
@@ -176,9 +226,19 @@ function diffBranchDeclarations(
   };
 }
 
+function uniqueSortedLines(lines: number[]): number[] {
+  return Array.from(new Set(lines.filter((n) => Number.isFinite(n) && n > 0))).sort(
+    (a, b) => a - b,
+  );
+}
+
 /**
  * Compares base, local, and remote AST analyses for a single file to detect
- * intra-file semantic conflicts, signature/caller mismatches, rename conflicts, and syntax errors.
+ * intra-file semantic conflicts, signature/caller mismatches, rename conflicts,
+ * same-symbol concurrent edits, symbol delete-vs-modify, and syntax errors.
+ *
+ * Findings with `confirmed: true` are deterministic AST/arity/parser conflicts.
+ * Findings with `confirmed: false` are possible semantic risks for human review.
  */
 export function analyzeThreeWaySemantics(params: {
   base: ParsedFileAnalysis;
@@ -193,6 +253,7 @@ export function analyzeThreeWaySemantics(params: {
   const localDiff = diffBranchDeclarations(base, local, 'local');
   const remoteDiff = diffBranchDeclarations(base, remote, 'remote');
   const findings: SemanticConflictFinding[] = [];
+  const errorSymbols = new Set<string>();
 
   if (!base.supported || !local.supported || !remote.supported) {
     findings.push({
@@ -201,6 +262,7 @@ export function analyzeThreeWaySemantics(params: {
       message: `Semantic analysis is not supported for language "${base.language}" (${base.filePath}); relying on text-level diff.`,
       affectedLines: [],
       uncertain: true,
+      confirmed: false,
     });
     return { localDiff, remoteDiff, findings };
   }
@@ -213,6 +275,7 @@ export function analyzeThreeWaySemantics(params: {
       message: `Local branch syntax error at line ${diag.line}: ${diag.message}`,
       affectedLines: [diag.line],
       uncertain: false,
+      confirmed: true,
     });
   }
   for (const diag of remote.diagnostics) {
@@ -222,6 +285,7 @@ export function analyzeThreeWaySemantics(params: {
       message: `Remote branch syntax error at line ${diag.line}: ${diag.message}`,
       affectedLines: [diag.line],
       uncertain: false,
+      confirmed: true,
     });
   }
 
@@ -237,13 +301,14 @@ export function analyzeThreeWaySemantics(params: {
       message: msg,
       affectedLines: [],
       uncertain: true,
+      confirmed: false,
     });
   }
 
-  // Check concurrent signature changes on the same declaration
   const localSigMap = new Map(localDiff.signatureChanges.map((s) => [s.name, s]));
   const remoteSigMap = new Map(remoteDiff.signatureChanges.map((s) => [s.name, s]));
 
+  // Check concurrent signature changes on the same declaration
   for (const [name, lSig] of localSigMap) {
     const rSig = remoteSigMap.get(name);
     if (rSig && lSig.updatedSignature !== rSig.updatedSignature) {
@@ -252,9 +317,47 @@ export function analyzeThreeWaySemantics(params: {
         severity: 'error',
         symbolName: name,
         message: `Both local and remote modified the signature of ${lSig.kind} "${name}" differently.`,
-        affectedLines: [lSig.startLine, rSig.startLine],
+        affectedLines: uniqueSortedLines([lSig.startLine, rSig.startLine]),
         uncertain: false,
+        confirmed: true,
       });
+      errorSymbols.add(name);
+    }
+  }
+
+  // Check both branches adding a declaration with the same name but different content
+  const remoteAddedByName = new Map(remoteDiff.addedDeclarations.map((d) => [d.name, d]));
+  for (const lAdd of localDiff.addedDeclarations) {
+    const rAdd = remoteAddedByName.get(lAdd.name);
+    if (!rAdd) continue;
+    if (sameDeclarationContent(lAdd, rAdd)) continue;
+    findings.push({
+      kind: 'concurrent_declaration_edit',
+      severity: 'error',
+      symbolName: lAdd.name,
+      message: `Both local and remote added a different ${lAdd.kind} declaration named "${lAdd.name}".`,
+      affectedLines: uniqueSortedLines([lAdd.startLine, rAdd.startLine]),
+      uncertain: false,
+      confirmed: true,
+    });
+    errorSymbols.add(lAdd.name);
+  }
+
+  // Check both branches renaming the same symbol to different names
+  const remoteRenamesByOld = new Map(remoteDiff.renamedSymbols.map((r) => [r.oldName, r]));
+  for (const ren of localDiff.renamedSymbols) {
+    const rRen = remoteRenamesByOld.get(ren.oldName);
+    if (rRen && rRen.newName !== ren.newName) {
+      findings.push({
+        kind: 'concurrent_declaration_edit',
+        severity: 'error',
+        symbolName: ren.oldName,
+        message: `Local renamed "${ren.oldName}" to "${ren.newName}", while remote renamed it to "${rRen.newName}".`,
+        affectedLines: uniqueSortedLines([ren.startLine, rRen.startLine]),
+        uncertain: false,
+        confirmed: true,
+      });
+      errorSymbols.add(ren.oldName);
     }
   }
 
@@ -270,9 +373,11 @@ export function analyzeThreeWaySemantics(params: {
         severity: 'error',
         symbolName: ren.oldName,
         message: `Local renamed "${ren.oldName}" to "${ren.newName}", while remote still references or modified "${ren.oldName}".`,
-        affectedLines: [ren.startLine, ...remoteCallers.map((c) => c.line)],
+        affectedLines: uniqueSortedLines([ren.startLine, ...remoteCallers.map((c) => c.line)]),
         uncertain: false,
+        confirmed: true,
       });
+      errorSymbols.add(ren.oldName);
     }
   }
   for (const ren of remoteDiff.renamedSymbols) {
@@ -286,18 +391,187 @@ export function analyzeThreeWaySemantics(params: {
         severity: 'error',
         symbolName: ren.oldName,
         message: `Remote renamed "${ren.oldName}" to "${ren.newName}", while local still references or modified "${ren.oldName}".`,
-        affectedLines: [ren.startLine, ...localCallers.map((c) => c.line)],
+        affectedLines: uniqueSortedLines([ren.startLine, ...localCallers.map((c) => c.line)]),
         uncertain: false,
+        confirmed: true,
       });
+      errorSymbols.add(ren.oldName);
     }
   }
 
-  // Check signature change in one branch vs call-site arity in the other branch
+  // Symbol-level delete vs modify / still-referenced detection
+  const localRemovedByName = new Map(localDiff.removedDeclarations.map((d) => [d.name, d]));
+  const remoteRemovedByName = new Map(remoteDiff.removedDeclarations.map((d) => [d.name, d]));
+  const localChangedByName = new Map(localDiff.changedDeclarations.map((c) => [c.name, c]));
+  const remoteChangedByName = new Map(remoteDiff.changedDeclarations.map((c) => [c.name, c]));
+  const localRenamedOld = new Set(localDiff.renamedSymbols.map((r) => r.oldName));
+  const remoteRenamedOld = new Set(remoteDiff.renamedSymbols.map((r) => r.oldName));
+
+  const referencesByName = (ast: ParsedFileAnalysis, name: string) =>
+    ast.references.filter((r) => r.name === name);
+
+  for (const [name, removed] of localRemovedByName) {
+    if (localRenamedOld.has(name) || remoteRemovedByName.has(name)) continue;
+    const rChange = remoteChangedByName.get(name);
+    const rRefs = referencesByName(remote, name);
+    if (rChange || rRefs.length > 0) {
+      findings.push({
+        kind: 'delete_vs_modify',
+        severity: 'error',
+        symbolName: name,
+        message: rChange
+          ? `Local deleted ${removed.kind} "${name}", while remote modified the same symbol.`
+          : `Local deleted ${removed.kind} "${name}", while remote still references it.`,
+        affectedLines: uniqueSortedLines([
+          removed.startLine,
+          ...(rChange ? [rChange.startLine] : []),
+          ...rRefs.map((r) => r.line),
+        ]),
+        uncertain: false,
+        confirmed: true,
+      });
+      errorSymbols.add(name);
+    }
+  }
+  for (const [name, removed] of remoteRemovedByName) {
+    if (remoteRenamedOld.has(name) || localRemovedByName.has(name)) continue;
+    const lChange = localChangedByName.get(name);
+    const lRefs = referencesByName(local, name);
+    if (lChange || lRefs.length > 0) {
+      findings.push({
+        kind: 'delete_vs_modify',
+        severity: 'error',
+        symbolName: name,
+        message: lChange
+          ? `Remote deleted ${removed.kind} "${name}", while local modified the same symbol.`
+          : `Remote deleted ${removed.kind} "${name}", while local still references it.`,
+        affectedLines: uniqueSortedLines([
+          removed.startLine,
+          ...(lChange ? [lChange.startLine] : []),
+          ...lRefs.map((r) => r.line),
+        ]),
+        uncertain: false,
+        confirmed: true,
+      });
+      errorSymbols.add(name);
+    }
+  }
+
+  // Non-overlapping edits to the same logical symbol (possible semantic risk)
+  const localChangedNames = new Set(localDiff.changedDeclarations.map((c) => c.name));
+  for (const rChange of remoteDiff.changedDeclarations) {
+    if (!localChangedNames.has(rChange.name)) continue;
+    if (errorSymbols.has(rChange.name)) continue;
+    const lFinal = local.declarations.find((d) => d.name === rChange.name);
+    const rFinal = remote.declarations.find((d) => d.name === rChange.name);
+    if (lFinal && rFinal && sameDeclarationContent(lFinal, rFinal)) {
+      // Identical concurrent edits converge to the same declaration.
+      continue;
+    }
+
+    // Classes are compared per member so independent method edits are not flagged
+    // as same-symbol conflicts.
+    if (rChange.kind === 'class' && lFinal?.members && rFinal?.members) {
+      const baseDecl = base.declarations.find((d) => d.name === rChange.name);
+      const memberKey = (m: { kind: string; name: string }) => `${m.kind}:${m.name}`;
+      const baseMembers = new Map((baseDecl?.members ?? []).map((m) => [memberKey(m), m]));
+      const localMembers = new Map(lFinal.members.map((m) => [memberKey(m), m]));
+      const remoteMembers = new Map(rFinal.members.map((m) => [memberKey(m), m]));
+
+      for (const [key, baseMember] of baseMembers) {
+        const lMember = localMembers.get(key);
+        const rMember = remoteMembers.get(key);
+        const baseHash = baseMember.contentHash ?? baseMember.signature;
+        const fullName = `${rChange.name}.${baseMember.name}`;
+        if (!lMember && rMember) {
+          const rHash = rMember.contentHash ?? rMember.signature;
+          if (rHash !== baseHash) {
+            findings.push({
+              kind: 'delete_vs_modify',
+              severity: 'error',
+              symbolName: fullName,
+              message: `Local deleted class member "${fullName}", while remote modified it.`,
+              affectedLines: uniqueSortedLines([baseMember.startLine, rMember.startLine]),
+              uncertain: false,
+              confirmed: true,
+            });
+            errorSymbols.add(fullName);
+          }
+          continue;
+        }
+        if (lMember && !rMember) {
+          const lHash = lMember.contentHash ?? lMember.signature;
+          if (lHash !== baseHash) {
+            findings.push({
+              kind: 'delete_vs_modify',
+              severity: 'error',
+              symbolName: fullName,
+              message: `Remote deleted class member "${fullName}", while local modified it.`,
+              affectedLines: uniqueSortedLines([lMember.startLine, baseMember.startLine]),
+              uncertain: false,
+              confirmed: true,
+            });
+            errorSymbols.add(fullName);
+          }
+          continue;
+        }
+        if (!lMember || !rMember) continue;
+        const lHash = lMember.contentHash ?? lMember.signature;
+        const rHash = rMember.contentHash ?? rMember.signature;
+        if (lHash === baseHash || rHash === baseHash || lHash === rHash) continue;
+        const [memberKind] = key.split(':');
+        findings.push({
+          kind: 'concurrent_symbol_edit',
+          severity: 'warning',
+          symbolName: `${rChange.name}.${baseMember.name}`,
+          message: `Both local and remote modified ${memberKind} "${rChange.name}.${baseMember.name}". The textual edits may not overlap, but they affect the same class member.`,
+          affectedLines: uniqueSortedLines([lMember.startLine, rMember.startLine]),
+          uncertain: true,
+          confirmed: false,
+        });
+      }
+      for (const [key, lMember] of localMembers) {
+        if (baseMembers.has(key)) continue;
+        const rMember = remoteMembers.get(key);
+        if (!rMember) continue;
+        const lHash = lMember.contentHash ?? lMember.signature;
+        const rHash = rMember.contentHash ?? rMember.signature;
+        if (lHash === rHash) continue;
+        findings.push({
+          kind: 'concurrent_symbol_edit',
+          severity: 'warning',
+          symbolName: `${rChange.name}.${lMember.name}`,
+          message: `Both local and remote added different versions of "${rChange.name}.${lMember.name}".`,
+          affectedLines: uniqueSortedLines([lMember.startLine, rMember.startLine]),
+          uncertain: true,
+          confirmed: false,
+        });
+      }
+      continue;
+    }
+
+    const lChange = localChangedByName.get(rChange.name);
+    findings.push({
+      kind: 'concurrent_symbol_edit',
+      severity: 'warning',
+      symbolName: rChange.name,
+      message: `Both local and remote modified ${rChange.kind} "${rChange.name}". The textual edits may not overlap, but they affect the same code symbol and may be semantically incompatible.`,
+      affectedLines: uniqueSortedLines([
+        ...(lChange ? [lChange.startLine] : []),
+        rChange.startLine,
+      ]),
+      uncertain: true,
+      confirmed: false,
+    });
+  }
+
+  // Check signature change in one branch vs call-site arity or concurrent caller modification in the other
   const checkSigVsCaller = (
     sigChanges: SignatureChange[],
     sigBranchAst: ParsedFileAnalysis,
     otherBranchAst: ParsedFileAnalysis,
     sigBranchName: 'local' | 'remote',
+    otherDiff: TwoWaySemanticDiff,
   ) => {
     for (const sc of sigChanges) {
       const updatedDecl = sigBranchAst.declarations.find((d) => d.name === sc.name);
@@ -308,10 +582,11 @@ export function analyzeThreeWaySemantics(params: {
       const hasRest = updatedDecl.parameters.some((p) => p.rest);
       const maxArgs = hasRest ? Infinity : updatedDecl.parameters.length;
 
-      const mismatchedCalls = otherBranchAst.references.filter(
+      const otherCalls = otherBranchAst.references.filter(
+        (r) => r.name === sc.name && r.isCallExpression && r.argumentCount !== undefined,
+      );
+      const mismatchedCalls = otherCalls.filter(
         (r) =>
-          r.name === sc.name &&
-          r.isCallExpression &&
           r.argumentCount !== undefined &&
           (r.argumentCount < minArgs || r.argumentCount > maxArgs),
       );
@@ -321,29 +596,95 @@ export function analyzeThreeWaySemantics(params: {
           severity: 'error',
           symbolName: sc.name,
           message: `${sigBranchName} changed "${sc.name}" signature to "${sc.updatedSignature}", which is incompatible with ${mismatchedCalls.length} call site(s) in the other branch.`,
-          affectedLines: [sc.startLine, ...mismatchedCalls.map((c) => c.line)],
+          affectedLines: uniqueSortedLines([
+            sc.startLine,
+            ...mismatchedCalls.map((c) => c.line),
+          ]),
           uncertain: false,
+          confirmed: true,
+        });
+        errorSymbols.add(sc.name);
+        continue;
+      }
+
+      // Arity may still be compatible, but concurrent edits to a caller are a possible semantic risk.
+      const otherChangedNames = new Set(otherDiff.changedDeclarations.map((c) => c.name));
+      const concurrentCallerEdits = otherCalls.filter(
+        (r) => r.enclosingDeclaration && otherChangedNames.has(r.enclosingDeclaration),
+      );
+      if (concurrentCallerEdits.length > 0) {
+        findings.push({
+          kind: 'signature_vs_caller',
+          severity: 'warning',
+          symbolName: sc.name,
+          message: `${sigBranchName} changed "${sc.name}" signature to "${sc.updatedSignature}", while the other branch concurrently modified ${concurrentCallerEdits.length} caller(s). Argument counts are currently compatible, but semantics may have drifted.`,
+          affectedLines: uniqueSortedLines([
+            sc.startLine,
+            ...concurrentCallerEdits.map((c) => c.line),
+          ]),
+          uncertain: true,
+          confirmed: false,
         });
       }
     }
   };
 
-  checkSigVsCaller(localDiff.signatureChanges, local, remote, 'local');
-  checkSigVsCaller(remoteDiff.signatureChanges, remote, local, 'remote');
+  checkSigVsCaller(localDiff.signatureChanges, local, remote, 'local', remoteDiff);
+  checkSigVsCaller(remoteDiff.signatureChanges, remote, local, 'remote', localDiff);
 
   // Check concurrent import modifications for the same module specifier
-  const localImpMap = new Map(localDiff.importChanges.map((i) => [i.moduleSpecifier, i]));
+  const localImpChanges = new Map(localDiff.importChanges.map((i) => [i.moduleSpecifier, i]));
   for (const rImp of remoteDiff.importChanges) {
-    const lImp = localImpMap.get(rImp.moduleSpecifier);
-    if (lImp) {
-      findings.push({
-        kind: 'import_export_inconsistency',
-        severity: 'warning',
-        message: `Both local and remote modified imports from "${rImp.moduleSpecifier}".`,
-        affectedLines: [lImp.startLine, rImp.startLine],
-        uncertain: false,
-      });
+    const lImp = localImpChanges.get(rImp.moduleSpecifier);
+    if (!lImp) continue;
+    const lFinal = local.imports.find((i) => i.moduleSpecifier === rImp.moduleSpecifier);
+    const rFinal = remote.imports.find((i) => i.moduleSpecifier === rImp.moduleSpecifier);
+    if (lFinal && rFinal && importBindingSignature(lFinal) === importBindingSignature(rFinal)) {
+      // Both branches converged on the exact same import binding.
+      continue;
     }
+    findings.push({
+      kind: 'import_export_inconsistency',
+      severity: 'warning',
+      message: `Both local and remote modified imports from "${rImp.moduleSpecifier}" differently.`,
+      affectedLines: uniqueSortedLines([lImp.startLine, rImp.startLine]),
+      uncertain: true,
+      confirmed: false,
+    });
+  }
+
+  // Export removal in one branch vs declaration modification in the other
+  const localExportNames = new Set(local.exports.map((e) => e.name));
+  const remoteExportNames = new Set(remote.exports.map((e) => e.name));
+  for (const name of localDiff.removedExports) {
+    if (!remoteExportNames.has(name)) continue;
+    const rChange = remoteChangedByName.get(name);
+    if (!rChange) continue;
+    findings.push({
+      kind: 'import_export_inconsistency',
+      severity: 'error',
+      symbolName: name,
+      message: `Local removed export "${name}", while remote modified its declaration.`,
+      affectedLines: uniqueSortedLines([rChange.startLine]),
+      uncertain: false,
+      confirmed: true,
+    });
+    errorSymbols.add(name);
+  }
+  for (const name of remoteDiff.removedExports) {
+    if (!localExportNames.has(name)) continue;
+    const lChange = localChangedByName.get(name);
+    if (!lChange) continue;
+    findings.push({
+      kind: 'import_export_inconsistency',
+      severity: 'error',
+      symbolName: name,
+      message: `Remote removed export "${name}", while local modified its declaration.`,
+      affectedLines: uniqueSortedLines([lChange.startLine]),
+      uncertain: false,
+      confirmed: true,
+    });
+    errorSymbols.add(name);
   }
 
   return { localDiff, remoteDiff, findings };
