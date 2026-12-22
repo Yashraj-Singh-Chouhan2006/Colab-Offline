@@ -1,178 +1,34 @@
-import {
-  CheckpointId,
-  ConflictClass,
-  ConflictId,
-  ConflictRecord,
-  ConflictStatus,
-  FileId,
-  ProjectId,
-} from '@offlinemesh/contracts';
+import { ConflictClass } from '@offlinemesh/contracts';
 import {
   ParsedFileAnalysis,
-  ProjectFileSnapshot,
   SemanticConflictFinding,
-  SemanticIssue,
-  analyzeProjectSemantics,
   analyzeThreeWaySemantics,
   isSupportedLanguage,
   parseSourceFile,
 } from '@offlinemesh/semantic-analysis';
 import {
-  DiffHunk,
   LineRange,
   computeChangedLineRange,
   computeLineDiffHunks,
   hunksOverlap,
   performThreeWayMerge,
 } from '../three-way-merge/index.js';
-import { RECOVERY_OPTIONS, ResolutionOption } from '../recovery/index.js';
+import { RECOVERY_OPTIONS } from '../recovery/index.js';
+import { buildCrossFileImpacts } from './cross-file.js';
+import { deterministicConflictId } from './record-mapper.js';
+import {
+  AffectedCodeRange,
+  ConflictReport,
+  ConflictSeverity,
+  CrossFileImpact,
+  DETECTOR_VERSION,
+  RiskClassification,
+  ThreeWayMergeInput,
+} from './types.js';
 
-export const DETECTOR_VERSION = '1.2.0';
-
-export type ConflictSeverity = 'none' | 'info' | 'warning' | 'error' | 'critical';
-export type RiskClassification = 'clean' | 'possible_semantic_risk' | 'confirmed_conflict';
-
-export interface CrdtRevisionMetadata {
-  baseCheckpointId?: CheckpointId;
-  baseStateVector?: string;
-  localStateVector?: string;
-  remoteStateVector?: string;
-  localActorId?: string;
-  remoteActorId?: string;
-  /**
-   * Indicates how the three snapshots were obtained.
-   * 'merged_only' signals that only a post-Yjs merged document was available,
-   * in which case original branches cannot be reconstructed.
-   */
-  snapshotSource: 'preserved_revisions' | 'checkpoint_pair' | 'merged_only';
-}
-
-export interface ThreeWayMergeInput {
-  projectId: ProjectId;
-  fileId: FileId;
-  filePath: string;
-  language: string;
-  baseContent: string;
-  localContent: string;
-  remoteContent: string;
-  /**
-   * Explicit file-deletion flags for this file on each branch. Text content
-   * alone cannot distinguish "deleted" from "edited to empty"; callers that
-   * delete a manifest entry must set the matching flag so delete-vs-edit,
-   * agreed deletion, dependent-import breakage, and suggestedDeletion are
-   * classified correctly.
-   */
-  localDeleted?: boolean;
-  remoteDeleted?: boolean;
-  projectContext?: {
-    baseFiles?: ProjectFileSnapshot[];
-    localFiles?: ProjectFileSnapshot[];
-    remoteFiles?: ProjectFileSnapshot[];
-  };
-  revisionMetadata?: CrdtRevisionMetadata;
-}
-
-export interface AffectedCodeRange {
-  source: 'local' | 'remote' | 'overlap' | 'semantic';
-  startLine: number;
-  endLine: number;
-  kind: 'insert' | 'delete' | 'replace' | 'semantic';
-  description: string;
-}
-
-export interface CrossFileImpact {
-  sourceFileId: FileId;
-  sourceFilePath: string;
-  targetFileId?: FileId;
-  symbolName?: string;
-  line: number;
-  kind: SemanticIssue['kind'];
-  message: string;
-  uncertain: boolean;
-}
-
-export interface ConflictReport {
-  conflictId: ConflictId;
-  projectId: ProjectId;
-  fileId: FileId;
-  filePath: string;
-  language: string;
-  hasConflict: boolean;
-  /**
-   * Distinguishes deterministic conflicts from heuristic possible semantic risks
-   * that require human review but do not by themselves prove a broken merge.
-   */
-  riskClassification: RiskClassification;
-  conflictKind: ConflictClass | 'none';
-  severity: ConflictSeverity;
-  resolutionStatus: ConflictStatus;
-  baseContent: string;
-  localContent: string;
-  remoteContent: string;
-  suggestedMergedContent?: string;
-  /** True when the only safe resolution is accepting a file deletion (one branch deleted, other unchanged). */
-  suggestedDeletion: boolean;
-  canAutoMerge: boolean;
-  localDiffs: DiffHunk[];
-  remoteDiffs: DiffHunk[];
-  affectedRanges: AffectedCodeRange[];
-  affectedSymbols: string[];
-  semanticFindings: SemanticConflictFinding[];
-  crossFileImpacts: CrossFileImpact[];
-  explanation: string;
-  evidence: string[];
-  resolutionOptions: ResolutionOption[];
-  detectorVersion: string;
-  uncertain: boolean;
-  limitations: string[];
-  revisionMetadata?: CrdtRevisionMetadata;
-}
-
-/**
- * Deterministic 128-bit FNV-style fingerprint formatted as a valid UUID so
- * identical inputs always yield the same conflictId and the value is compatible
- * with the UUID conflict_id column in the persistence schema.
- */
-function deterministicConflictId(input: ThreeWayMergeInput): ConflictId {
-  const contextParts: string[] = [];
-  const addContext = (label: string, files?: ProjectFileSnapshot[]) => {
-    if (!files) return;
-    for (const f of [...files].sort((a, b) => a.filePath.localeCompare(b.filePath))) {
-      contextParts.push(`${label}:${f.fileId}:${f.filePath}:${f.content}`);
-    }
-  };
-  addContext('base', input.projectContext?.baseFiles);
-  addContext('local', input.projectContext?.localFiles);
-  addContext('remote', input.projectContext?.remoteFiles);
-
-  const payload = [
-    DETECTOR_VERSION,
-    input.projectId,
-    input.fileId,
-    input.filePath,
-    input.language,
-    input.baseContent,
-    input.localContent,
-    input.remoteContent,
-    String(Boolean(input.localDeleted)),
-    String(Boolean(input.remoteDeleted)),
-    ...contextParts,
-  ].join('\u0000');
-
-  const seeds = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
-  const lanes = seeds.map((seed) => {
-    let hash = seed;
-    for (let i = 0; i < payload.length; i++) {
-      hash ^= payload.charCodeAt(i);
-      hash = Math.imul(hash, 0x01000193);
-    }
-    return (hash >>> 0).toString(16).padStart(8, '0');
-  });
-  const hex = lanes.join('');
-  // Set RFC 4122 version (5) and variant (8) nibbles.
-  const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-  return uuid;
-}
+export * from './types.js';
+export { deterministicConflictId, toConflictRecord } from './record-mapper.js';
+export { buildCrossFileImpacts, buildProjectView } from './cross-file.js';
 
 /**
  * Classifies concurrent edits on the same file against a common base (TRD §6.1 & §6.3).
@@ -200,170 +56,6 @@ export function classifyFileEditConflict(
     localRange,
     remoteRange,
   };
-}
-
-function normalizeProjectPath(filePath: string): string {
-  return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
-}
-
-function stripSourceExtension(filePath: string): string {
-  return normalizeProjectPath(filePath).replace(/\.(ts|tsx|js|jsx|mjs|cjs)$/i, '');
-}
-
-function resolvesImportToTarget(fromFilePath: string, specifier: string, targetPath: string): boolean {
-  if (!specifier.startsWith('.')) return false;
-  const fromParts = normalizeProjectPath(fromFilePath).split('/');
-  fromParts.pop();
-  const combined = [...fromParts];
-  for (const part of normalizeProjectPath(specifier).split('/')) {
-    if (part === '.' || part === '') continue;
-    if (part === '..') {
-      if (combined.length > 0) combined.pop();
-    } else {
-      combined.push(part);
-    }
-  }
-  return stripSourceExtension(combined.join('/')) === stripSourceExtension(targetPath);
-}
-
-function issueSignature(issue: SemanticIssue): string {
-  return [issue.kind, issue.fileId, issue.targetFileId ?? '', issue.symbolName ?? '', issue.message].join('|');
-}
-
-/**
- * Builds a project view for analysis. When base snapshots exist, non-target
- * files are three-way merged with the same text layer so local snapshots do
- * not silently hide remote updates.
- */
-function buildProjectView(
-  input: ThreeWayMergeInput,
-  candidateContent: string | null,
-  targetDeleted: boolean,
-): ProjectFileSnapshot[] {
-  const baseFiles = input.projectContext?.baseFiles ?? [];
-  const localFiles = input.projectContext?.localFiles ?? [];
-  const remoteFiles = input.projectContext?.remoteFiles ?? [];
-  const baseById = new Map(baseFiles.map((f) => [f.fileId, f]));
-  const localById = new Map(localFiles.map((f) => [f.fileId, f]));
-  const remoteById = new Map(remoteFiles.map((f) => [f.fileId, f]));
-  const ids = new Set<FileId>([
-    ...baseFiles.map((f) => f.fileId),
-    ...localFiles.map((f) => f.fileId),
-    ...remoteFiles.map((f) => f.fileId),
-    input.fileId,
-  ]);
-
-  const view: ProjectFileSnapshot[] = [];
-  for (const id of ids) {
-    const base = baseById.get(id);
-    const local = localById.get(id);
-    const remote = remoteById.get(id);
-    const sample = local ?? remote ?? base;
-    if (!sample) continue;
-
-    if (id === input.fileId) {
-      if (targetDeleted) continue;
-      if (candidateContent !== null) {
-        view.push({
-          fileId: input.fileId,
-          filePath: input.filePath,
-          language: input.language,
-          content: candidateContent,
-        });
-      } else {
-        view.push({ ...sample, fileId: input.fileId, filePath: input.filePath, language: input.language });
-      }
-      continue;
-    }
-
-    if (base && local && remote) {
-      const merged = performThreeWayMerge(base.content, local.content, remote.content);
-      const content =
-        !merged.hasTextConflict && merged.mergedContent !== null ? merged.mergedContent : local.content;
-      view.push({ ...sample, content });
-    } else if (local && remote) {
-      view.push({ ...sample, content: local.content });
-    } else {
-      view.push({ ...sample });
-    }
-  }
-  return view;
-}
-
-function buildCrossFileImpacts(
-  input: ThreeWayMergeInput,
-  candidateContent: string | null,
-  forceUncertain = false,
-): CrossFileImpact[] {
-  const impacts: CrossFileImpact[] = [];
-  if (!input.projectContext) return impacts;
-
-  const { baseFiles, localFiles, remoteFiles } = input.projectContext;
-  if (!localFiles && !remoteFiles && !baseFiles) return impacts;
-
-  const targetDeleted = Boolean(input.localDeleted || input.remoteDeleted);
-  const candidateFiles = buildProjectView(input, candidateContent, targetDeleted);
-  const index = analyzeProjectSemantics(candidateFiles);
-
-  // Compare against the base project snapshot so pre-existing issues are not
-  // reclassified as merge conflicts caused by the current edit.
-  const hasBaseProject = Boolean(baseFiles && baseFiles.length > 0);
-  const baseIssueKeys = new Set<string>();
-  const baseMap = new Map<FileId, ProjectFileSnapshot>();
-  if (baseFiles && baseFiles.length > 0) {
-    for (const f of baseFiles) baseMap.set(f.fileId, f);
-  } else {
-    // Without explicit base snapshots, compare the target's own issues against
-    // its base revision using remote non-target files (or local for
-    // local-only files) for import/export resolution. Dependent-file issues
-    // are not suppressed in this mode because their base content is unknown.
-    const localById = new Map((localFiles ?? []).map((f) => [f.fileId, f]));
-    const remoteById = new Map((remoteFiles ?? []).map((f) => [f.fileId, f]));
-    for (const id of new Set<FileId>([...localById.keys(), ...remoteById.keys()])) {
-      if (id === input.fileId) continue;
-      const snapshot = remoteById.get(id) ?? localById.get(id);
-      if (snapshot) baseMap.set(id, snapshot);
-    }
-  }
-  baseMap.set(input.fileId, {
-    fileId: input.fileId,
-    filePath: input.filePath,
-    language: input.language,
-    content: input.baseContent,
-  });
-  const baseIndex = analyzeProjectSemantics(Array.from(baseMap.values()));
-  for (const issue of baseIndex.issues) baseIssueKeys.add(issueSignature(issue));
-
-  for (const issue of index.issues) {
-    if (issue.kind === 'syntax_error') continue;
-    const unresolvedDeletedDependency =
-      targetDeleted &&
-      issue.kind === 'broken_import' &&
-      Boolean(issue.moduleSpecifier) &&
-      resolvesImportToTarget(issue.filePath, issue.moduleSpecifier!, input.filePath);
-    const involvesTarget =
-      issue.fileId === input.fileId ||
-      issue.targetFileId === input.fileId ||
-      unresolvedDeletedDependency;
-    if (!involvesTarget) continue;
-    // Dependent-file issues are only safely comparable to base when full base
-    // project snapshots were supplied.
-    if ((hasBaseProject || issue.fileId === input.fileId) && baseIssueKeys.has(issueSignature(issue))) {
-      continue;
-    }
-    impacts.push({
-      sourceFileId: issue.fileId,
-      sourceFilePath: issue.filePath,
-      targetFileId: issue.targetFileId ?? (unresolvedDeletedDependency ? input.fileId : undefined),
-      symbolName: issue.symbolName,
-      line: issue.line,
-      kind: issue.kind,
-      message: issue.message,
-      uncertain: issue.uncertain || forceUncertain,
-    });
-  }
-
-  return impacts;
 }
 
 function baseDeclarationSymbols(input: ThreeWayMergeInput): string[] {
@@ -950,80 +642,5 @@ export function analyzeThreeWayMerge(input: ThreeWayMergeInput): ConflictReport 
     uncertain,
     limitations,
     revisionMetadata: input.revisionMetadata,
-  };
-}
-
-/**
- * Runtime view of a ConflictRecord enriched with the report metadata that the
- * frozen @offlinemesh/contracts ConflictRecord cannot carry as typed fields.
- * Extra fields are additive; the object remains a valid ConflictRecord for
- * ConflictPanel, persistence, and existing callers.
- */
-export interface ConflictRecordView extends ConflictRecord {
-  riskClassification: RiskClassification;
-  hasConflict: boolean;
-  uncertain: boolean;
-  suggestedDeletion: boolean;
-}
-
-/**
- * Converts a ConflictReport into a canonical @offlinemesh/contracts ConflictRecord
- * for persistence in ConflictJournal and consumption by Developer 1's ConflictPanel.
- *
- * Contract limitation: ConflictClass has no `'none'` member, so clean/possible-risk
- * reports with conflictKind `'none'` fall back to `'non_overlap_same_file'` in the
- * frozen field; the true classification is preserved in the additive
- * `riskClassification` / `hasConflict` fields and as evidence entries.
- */
-export function toConflictRecord(report: ConflictReport): ConflictRecordView {
-  const startLines = report.affectedRanges
-    .map((r) => r.startLine)
-    .filter((n) => Number.isFinite(n));
-  const endLines = report.affectedRanges
-    .map((r) => r.endLine)
-    .filter((n) => Number.isFinite(n));
-  const affectedRangeStart = startLines.length > 0 ? Math.min(...startLines) : undefined;
-  const affectedRangeEnd = endLines.length > 0 ? Math.max(...endLines) : undefined;
-
-  const evidence: string[] = [];
-  const seenEvidence = new Set<string>();
-  const addEvidence = (entry: string) => {
-    if (seenEvidence.has(entry)) return;
-    seenEvidence.add(entry);
-    evidence.push(entry);
-  };
-  addEvidence(`hasConflict=${report.hasConflict}`);
-  addEvidence(`riskClassification=${report.riskClassification}`);
-  addEvidence(`uncertain=${report.uncertain}`);
-  if (report.suggestedDeletion) addEvidence('suggestedDeletion=true');
-  if (report.conflictKind === 'none') addEvidence('reportConflictKind=none');
-  for (const entry of report.evidence) addEvidence(entry);
-
-  return {
-    conflictId: report.conflictId,
-    projectId: report.projectId,
-    fileId: report.fileId,
-    baseCheckpointId: report.revisionMetadata?.baseCheckpointId,
-    baseStateVector: report.revisionMetadata?.baseStateVector,
-    baseContentRef: `snap:${report.conflictId}:base`,
-    localContentRef: `snap:${report.conflictId}:local`,
-    remoteContentRef: `snap:${report.conflictId}:remote`,
-    // Preserve an empty-string merged result (e.g. empty file) rather than
-    // dropping the reference via a truthiness check.
-    mergedContentRef:
-      report.suggestedMergedContent !== undefined
-        ? `snap:${report.conflictId}:merged`
-        : undefined,
-    affectedRangeStart,
-    affectedRangeEnd,
-    conflictKind: report.conflictKind === 'none' ? 'non_overlap_same_file' : report.conflictKind,
-    detectorVersion: report.detectorVersion,
-    confidence: report.uncertain ? 0.5 : 1.0,
-    evidence,
-    status: report.resolutionStatus,
-    riskClassification: report.riskClassification,
-    hasConflict: report.hasConflict,
-    uncertain: report.uncertain,
-    suggestedDeletion: report.suggestedDeletion,
   };
 }
