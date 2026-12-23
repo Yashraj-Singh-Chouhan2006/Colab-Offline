@@ -9,7 +9,7 @@ import {
   keymap,
 } from '@codemirror/view';
 import { detectLanguage, LanguageId } from '../languages';
-import { collectCompletionOptions } from './autocomplete';
+import { extractFileSymbols } from './autocomplete';
 
 interface LinePattern {
   prefix: RegExp;
@@ -129,26 +129,39 @@ export function computeInlineSuggestion(
   const lineMatch = findMatchingDocumentLineSuffix(docText, trimmed, currentLineIndex);
   if (lineMatch) return lineMatch;
 
-  // Fall back to prefix-matching the top IntelliSense symbol/snippet/env key.
+  // Fall back to prefix-matching local symbols, language keywords, and types.
   const tokenMatch = /([A-Za-z_$][A-Za-z0-9_$.]{1,40})$/.exec(beforeCursor);
   if (!tokenMatch) return null;
   const typed = tokenMatch[1]!;
   if (typed.length < 2) return null;
 
-  const options = collectCompletionOptions(filePath, docText, typed);
-  const best = options.find(
-    (opt) =>
-      opt.label.length > typed.length &&
-      opt.label.toLowerCase().startsWith(typed.toLowerCase()) &&
-      opt.label !== typed,
+  const lowerTyped = typed.toLowerCase();
+  const symbols = extractFileSymbols(filePath, docText);
+  const symbolMatch = symbols.find(
+    (s) =>
+      s.label.length > typed.length &&
+      s.label.toLowerCase().startsWith(lowerTyped) &&
+      s.label !== typed,
   );
-  if (!best) return null;
-
-  const remainder = best.label.slice(typed.length);
-  if (best.type === 'function' && !remainder.endsWith(')')) {
-    return `${remainder}()`;
+  if (symbolMatch) {
+    const remainder = symbolMatch.label.slice(typed.length);
+    if (symbolMatch.type === 'function' && !remainder.endsWith(')')) {
+      return `${remainder}()`;
+    }
+    return remainder;
   }
-  return remainder;
+
+  const lang = detectLanguage(filePath);
+  const kwMatch = [...lang.keywords, ...lang.types].find(
+    (word) =>
+      word.length > typed.length &&
+      word.toLowerCase().startsWith(lowerTyped) &&
+      word !== typed,
+  );
+  if (kwMatch) {
+    return kwMatch.slice(typed.length);
+  }
+  return null;
 }
 
 class InlineGhostWidget extends WidgetType {
