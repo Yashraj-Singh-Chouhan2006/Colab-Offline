@@ -263,25 +263,6 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
     onCursorChangeRef.current = onCursorChange;
   }, [onCursorChange]);
 
-  const [isLoading, setIsLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [internalSearchOpen, setInternalSearchOpen] = useState(false);
-  const [showReplace, setShowReplace] = useState(false);
-  const [searchOptions, setSearchOptions] = useState<SearchOptions>(INITIAL_SEARCH);
-  const [matchCount, setMatchCount] = useState(0);
-  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [searchError, setSearchError] = useState<string | null>(null);
-
-  const isSearchOpen = externalSearchOpen ?? internalSearchOpen;
-  const setSearchOpen = useCallback(
-    (open: boolean) => {
-      setInternalSearchOpen(open);
-      onSearchBarOpenChange?.(open);
-    },
-    [onSearchBarOpenChange],
-  );
-
-  // Bind CodeMirror 6 to Y.Text and awareness through Developer 2's openCollaborativeFile() API
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;

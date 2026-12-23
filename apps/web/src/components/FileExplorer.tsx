@@ -6,7 +6,6 @@ import { Modal } from './Modal';
 export interface FileExplorerProps {
   files: FileRecord[];
   activeFileId: FileId | null;
-  isLoading?: boolean;
   onSelectFile: (fileId: FileId) => void;
   onCreateFile: () => void;
   onDeleteFile?: (fileId: FileId) => void;
@@ -17,7 +16,6 @@ export interface FileExplorerProps {
 export const FileExplorer: React.FC<FileExplorerProps> = ({
   files,
   activeFileId,
-  isLoading = false,
   onSelectFile,
   onCreateFile,
   onDeleteFile,

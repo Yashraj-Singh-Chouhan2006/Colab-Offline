@@ -274,15 +274,7 @@ body,
   height: 100%;
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-html,
-body,
-#root {
+body {
   margin: 0;
   background: var(--bg);
   color: var(--text-primary);
@@ -329,54 +321,7 @@ button {
   background: var(--bg);
 }
 
-.ide-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.ide-sidebar {
-  width: 264px;
-  min-width: 220px;
-  max-width: 340px;
-  border-right: 1px solid var(--border-subtle);
-  background: var(--bg-panel);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.ide-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.ide-editor-area {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--bg-editor);
-}
-
-.ide-editor-canvas {
-  flex: 1;
-  min-height: 0;
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-/* ── Top Toolbar ─────────────────────────────────────────── */
 .topbar {
-  height: 44px;
-  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -685,44 +630,6 @@ button {
   animation: livePulse 1.8s infinite;
 }
 
-.topbar__logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, #2563eb, #38bdf8);
-  color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 800;
-}
-
-.topbar__title {
-  color: #f8fafc;
-}
-
-.topbar__divider {
-  width: 1px;
-  height: 18px;
-  background: var(--border-strong);
-}
-
-.project-selector__select {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  padding: 4px 10px;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-
-.project-selector__select:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-/* ── Sync Badge & Connection Pill ────────────────────────── */
 .sync-badge {
   font-size: 11px;
   padding: 4px 9px;
@@ -875,8 +782,9 @@ button {
   overflow: hidden;
 }
 
-.explorer-search {
+.explorer__header {
   display: flex;
+  justify-content: space-between;
   align-items: center;
   padding: 0 6px 8px;
 }
@@ -945,6 +853,7 @@ button {
 
 .explorer__list {
   list-style: none;
+  padding: 0;
   margin: 0;
   overflow-y: auto;
   flex: 1;
@@ -1065,64 +974,6 @@ button {
 .editor-pane {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-}
-
-.explorer-form__label { font-size: 11px; color: var(--text-secondary); }
-.explorer-form__input {
-  background: #0d1117;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  padding: 4px 8px;
-  font-size: 12px;
-}
-.explorer-form__error { margin: 0; font-size: 11px; color: #fca5a5; }
-.explorer-form__actions { display: flex; gap: 6px; justify-content: flex-end; }
-
-.tag-collision {
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(245, 158, 11, 0.2);
-  color: #fcd34d;
-  border: 1px solid rgba(245, 158, 11, 0.45);
-}
-
-/* ── Editor Tabs ─────────────────────────────────────────── */
-.editor-tabs {
-  display: flex;
-  align-items: stretch;
-  height: 36px;
-  flex-shrink: 0;
-  background: #0f172a;
-  border-bottom: 1px solid var(--border-subtle);
-  overflow-x: auto;
-}
-
-.editor-tab {
-  display: flex;
-  align-items: center;
-  border-right: 1px solid var(--border-subtle);
-  background: #0f172a;
-  color: var(--text-secondary);
-  max-width: 220px;
-}
-
-.editor-tab.is-active {
-  background: var(--bg-editor);
-  color: #f8fafc;
-  box-shadow: inset 0 2px 0 var(--accent);
-}
-
-.editor-tab__btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 6px 0 12px;
-  height: 100%;
-  border: none;
-  background: transparent;
-  cursor: pointer;
   min-width: 0;
   min-height: 0;
   background: var(--editor-bg);
