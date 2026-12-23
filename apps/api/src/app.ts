@@ -7,6 +7,7 @@ import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import JSZip from 'jszip';
+import { WebSocket, WebSocketServer } from 'ws';
 import * as Y from 'yjs';
 import {
   AuthLoginRequest,
@@ -47,7 +48,7 @@ export interface ApiAppOptions {
   jwtSecret: string;
   wsUrl: string;
   tenantId?: string;
-  corsOrigin?: string | string[];
+  corsOrigin?: boolean | string | string[];
   rateLimitMax?: number;
   logger?: boolean;
   groqApiKey?: string;
@@ -749,6 +750,69 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       return reply.code(404).send({ error: 'Invite code not found or expired' });
     }
     return { ready: invite.answerSdp !== null, answerSdp: invite.answerSdp };
+  });
+
+  // --- LAN IP Discovery for Cross-Device Invite Links ---
+  app.get('/api/v1/network/info', async () => {
+    const nets = os.networkInterfaces();
+    const candidates: string[] = [];
+    for (const iface of Object.values(nets)) {
+      for (const info of iface ?? []) {
+        if (info.family === 'IPv4' && !info.internal) {
+          candidates.push(info.address);
+        }
+      }
+    }
+    // Prefer standard private LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+    const lanIp =
+      candidates.find((ip) => ip.startsWith('192.168.')) ??
+      candidates.find((ip) => ip.startsWith('10.')) ??
+      candidates[0] ??
+      null;
+    return { lanIp, candidates };
+  });
+
+  // --- WebSocket Relay for Cross-Device PeerMesh Fallback (when WebRTC UDP is blocked) ---
+  const relayRooms = new Map<string, Set<WebSocket>>();
+  const wss = new WebSocketServer({ noServer: true });
+
+  wss.on('connection', (ws: WebSocket, _req: unknown, roomCode: string) => {
+    let room = relayRooms.get(roomCode);
+    if (!room) {
+      room = new Set();
+      relayRooms.set(roomCode, room);
+    }
+    room.add(ws);
+
+    ws.on('message', (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
+      const text = isBinary ? data : data.toString();
+      for (const peer of room!) {
+        if (peer !== ws && peer.readyState === WebSocket.OPEN) {
+          peer.send(text);
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      room?.delete(ws);
+      if (room && room.size === 0) {
+        relayRooms.delete(roomCode);
+      }
+    });
+  });
+
+  app.server.on('upgrade', (req, socket, head) => {
+    const url = req.url ?? '';
+    const match = /^\/api\/v1\/collab\/relay\/([A-Za-z0-9]{6})(?:\?.*)?$/.exec(url);
+    if (!match) return;
+    const roomCode = match[1].toUpperCase();
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req, roomCode);
+    });
+  });
+
+  app.addHook('onClose', async () => {
+    wss.close();
   });
 
   // --- Local Development Terminal Runner (disabled in production) ---
