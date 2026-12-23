@@ -16,9 +16,11 @@ const port = Number(process.env.API_PORT ?? 4000);
 const jwtSecret = process.env.JWT_SECRET ?? 'dev-only-insecure-secret-change-in-prod';
 const wsUrl = process.env.VITE_SYNC_WS_URL ?? 'ws://localhost:4001';
 const databaseUrl = process.env.DATABASE_URL;
-const corsOrigin = process.env.CORS_ORIGIN
+const corsOrigin: boolean | string[] = process.env.CORS_ORIGIN
   ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim())
-  : ['http://localhost:5173', 'http://127.0.0.1:5173'];
+  : process.env.NODE_ENV === 'production'
+    ? ['http://localhost:5173', 'http://127.0.0.1:5173']
+    : true;
 
 if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
   throw new Error('JWT_SECRET must be set in production');

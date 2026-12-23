@@ -67,7 +67,10 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState('');
-  const [cloudUrl, setCloudUrl] = useState('ws://localhost:4001');
+  const [cloudUrl, setCloudUrl] = useState(() => {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws`;
+  });
   const [cloudToken, setCloudToken] = useState('');
   const [cloudDocumentName, setCloudDocumentName] = useState(activeDocumentName);
   const [nameDraft, setNameDraft] = useState(localUser.name);
@@ -93,9 +96,28 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
 
   if (!open) return null;
 
+  const [lanOrigin, setLanOrigin] = useState<string>('');
+
+  useEffect(() => {
+    const host = window.location.hostname;
+    if (host !== 'localhost' && host !== '127.0.0.1') return;
+    fetch('/api/v1/network/info')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { lanIp?: string | null } | null) => {
+        if (data?.lanIp) {
+          const port = window.location.port ? `:${window.location.port}` : '';
+          setLanOrigin(`${window.location.protocol}//${data.lanIp}${port}`);
+        }
+      })
+      .catch(() => {
+        // Ignore when API is offline.
+      });
+  }, []);
+
   const isShortRelayCode = /^[A-Z0-9]{6}$/.test(inviteCode.trim());
+  const shareOrigin = lanOrigin || window.location.origin;
   const inviteLink = isShortRelayCode
-    ? `${window.location.origin}/?join=${inviteCode.trim()}`
+    ? `${shareOrigin}/?join=${inviteCode.trim()}`
     : '';
 
   useEffect(() => {

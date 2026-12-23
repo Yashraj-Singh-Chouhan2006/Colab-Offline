@@ -220,6 +220,8 @@ export class PeerMesh {
   private readonly remotePeers = new Map<string, RemotePeer>();
   private readonly peerConnections = new Map<string, RTCPeerConnection>();
   private readonly dataChannels = new Map<string, RTCDataChannel>();
+  private readonly relaySockets = new Map<string, WebSocket>();
+  private readonly relayTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   private broadcastChannel: BroadcastChannel | null = null;
   private pendingHostPc: RTCPeerConnection | null = null;
@@ -333,6 +335,7 @@ export class PeerMesh {
       if (res.ok) {
         const { code } = (await res.json()) as { code: string };
         this.startAnswerPolling(code, pc);
+        this.scheduleRelayFallback(code, pc);
         return code;
       }
     } catch {
@@ -422,6 +425,7 @@ export class PeerMesh {
       if (!postRes.ok) {
         throw new Error('Failed to send WebRTC answer to host.');
       }
+      this.scheduleRelayFallback(shortCode, pc);
       this.setState('connecting', 'Negotiating peer connection…');
       return '';
     }
@@ -472,6 +476,18 @@ export class PeerMesh {
     this.remotePeers.clear();
 
     this.closePendingHost();
+    for (const timer of this.relayTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.relayTimers.clear();
+    for (const ws of this.relaySockets.values()) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore teardown races.
+      }
+    }
+    this.relaySockets.clear();
     for (const pc of this.peerConnections.values()) {
       try {
         pc.close();
@@ -576,17 +592,96 @@ export class PeerMesh {
   }
 
   private createPeerConnection(role: 'host' | 'guest'): RTCPeerConnection {
+    const useStun =
+      this.mode === 'internet' || (typeof navigator !== 'undefined' && navigator.onLine);
     const pc = new RTCPeerConnection({
-      iceServers:
-        this.mode === 'lan'
-          ? []
-          : [{ urls: 'stun:stun.l.google.com:19302' }],
+      iceServers: useStun
+        ? [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+          ]
+        : [],
       iceCandidatePoolSize: 4,
     });
     const id = `${role}:${crypto.randomUUID()}`;
     this.peerConnections.set(id, pc);
     this.attachPeerConnection(pc, id);
     return pc;
+  }
+
+  private scheduleRelayFallback(code: string, pc: RTCPeerConnection): void {
+    const existingTimer = this.relayTimers.get(code);
+    if (existingTimer) clearTimeout(existingTimer);
+
+    const timer = setTimeout(() => {
+      this.relayTimers.delete(code);
+      if (!this.started) return;
+      // If WebRTC data channel is already open, no relay needed.
+      if (this.dataChannels.size > 0 && pc.connectionState === 'connected') {
+        return;
+      }
+      this.connectRelayLink(code);
+    }, 2000);
+    this.relayTimers.set(code, timer);
+  }
+
+  private connectRelayLink(code: string): void {
+    if (this.relaySockets.has(code) || typeof WebSocket === 'undefined') return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/api/v1/collab/relay/${code}`;
+    const ws = new WebSocket(wsUrl);
+    this.relaySockets.set(code, ws);
+
+    const linkId = `relay:${code}`;
+    const link: MeshLink = {
+      id: linkId,
+      transport: 'webrtc',
+      send: (message) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify(message));
+          } catch {
+            // Ignore send races.
+          }
+        }
+      },
+      close: () => {
+        try {
+          ws.close();
+        } catch {
+          // Ignore already-closed socket.
+        }
+        this.relaySockets.delete(code);
+        this.links.delete(linkId);
+        this.emitPresence();
+      },
+    };
+    this.links.set(linkId, link);
+
+    ws.onopen = () => {
+      this.role = this.role ?? 'guest';
+      this.setState('connected', 'Peer connected (relay)');
+      link.send({
+        v: 1,
+        type: 'hello',
+        from: this.localId,
+        user: this.store.user,
+      });
+      this.sendFullStateTo(link, this.localId);
+    };
+    ws.onmessage = (event) => {
+      try {
+        this.handleMessage(JSON.parse(String(event.data)) as MeshMessage, link);
+      } catch {
+        // Ignore malformed messages.
+      }
+    };
+    ws.onclose = () => {
+      this.relaySockets.delete(code);
+      this.links.delete(linkId);
+      this.removePeerForLink(link);
+      this.emitPresence();
+    };
   }
 
   private attachPeerConnection(pc: RTCPeerConnection, id?: string): void {
