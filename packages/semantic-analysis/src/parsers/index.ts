@@ -59,9 +59,13 @@ export class TypeScriptLanguageAnalyzer implements LanguageAnalyzer {
     projectFiles: Map<string, string>,
   ): Promise<SymbolReference[]> {
     const snapshots: ProjectFileSnapshot[] = [];
-    for (const [filePath, content] of projectFiles.entries()) {
+    for (const [mapKey, content] of projectFiles.entries()) {
+      const looksLikePath = mapKey.includes('/') || mapKey.includes('\\') || /\.[a-z0-9]+$/i.test(mapKey);
+      const filePath = looksLikePath
+        ? mapKey
+        : `${mapKey}${this.languageId === 'javascript' ? '.js' : '.ts'}`;
       snapshots.push({
-        fileId: filePath,
+        fileId: mapKey,
         filePath,
         language: filePath.endsWith('.js') || filePath.endsWith('.jsx') ? 'javascript' : 'typescript',
         content,
