@@ -29,8 +29,8 @@ namespace OfflineMesh.Desktop
         private readonly TcpListener _listener;
         private readonly Thread _acceptThread;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
-        private readonly string _workspaceRoot;
-        private readonly string _workspacePrefix;
+        private string _workspaceRoot;
+        private string _workspacePrefix;
         private volatile bool _running;
 
         public static LocalApiServer TryStart(int port)
@@ -192,6 +192,27 @@ namespace OfflineMesh.Desktop
                         path == "/api/v1/workspace/file/delete")
                     {
                         HandleWorkspaceDelete(stream, request);
+                        return;
+                    }
+
+                    if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                        path == "/api/v1/workspace/open")
+                    {
+                        HandleWorkspaceOpen(stream, request);
+                        return;
+                    }
+
+                    if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                        path == "/api/v1/workspace/project/create")
+                    {
+                        HandleWorkspaceCreateProject(stream, request);
+                        return;
+                    }
+
+                    if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                        path == "/api/v1/workspace/pick-folder")
+                    {
+                        HandleWorkspacePickFolder(stream);
                         return;
                     }
 
@@ -1025,6 +1046,119 @@ namespace OfflineMesh.Desktop
             payload["files"] = files;
             payload["directories"] = directories;
             WriteJson(stream, 200, "OK", payload, false);
+        }
+
+        private void SetWorkspaceRoot(string directory)
+        {
+            string full = Path.GetFullPath(directory);
+            Directory.CreateDirectory(full);
+            _workspaceRoot = full;
+            _workspacePrefix = full.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        }
+
+        private void HandleWorkspaceOpen(NetworkStream stream, RequestData request)
+        {
+            Dictionary<string, object> body = DeserializeBody(request);
+            string rawPath = GetString(body, "path").Trim().Trim('"', '\'');
+            if (string.IsNullOrEmpty(rawPath))
+            {
+                WriteError(stream, 400, "Folder path is required");
+                return;
+            }
+            string resolved = ResolveTerminalDirectory(rawPath, _workspaceRoot);
+            if (!Directory.Exists(resolved))
+            {
+                WriteError(stream, 404, "Folder not found: " + resolved);
+                return;
+            }
+            SetWorkspaceRoot(resolved);
+            HandleWorkspaceList(stream);
+        }
+
+        private void HandleWorkspaceCreateProject(NetworkStream stream, RequestData request)
+        {
+            Dictionary<string, object> body = DeserializeBody(request);
+            string rawName = GetString(body, "name").Trim();
+            if (string.IsNullOrEmpty(rawName) || rawName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                WriteError(stream, 400, "Valid project name is required");
+                return;
+            }
+            string parentRaw = GetString(body, "parentDir").Trim();
+            string baseParent = string.IsNullOrEmpty(parentRaw)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "OfflineMesh")
+                : ResolveTerminalDirectory(parentRaw, _workspaceRoot);
+
+            string projectDir = Path.Combine(baseParent, rawName);
+            try
+            {
+                SetWorkspaceRoot(projectDir);
+                string template = GetString(body, "template").Trim().ToLowerInvariant();
+                if (template == "python")
+                {
+                    File.WriteAllText(Path.Combine(projectDir, "main.py"), "def main():\n    print(\"Hello from " + rawName + "!\")\n\nif __name__ == \"__main__\":\n    main()\n", new UTF8Encoding(false));
+                    File.WriteAllText(Path.Combine(projectDir, "requirements.txt"), "# Add Python dependencies here\n", new UTF8Encoding(false));
+                }
+                else if (template == "node" || template == "typescript")
+                {
+                    File.WriteAllText(Path.Combine(projectDir, "index.ts"), "export function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n\nconsole.log(greet('" + rawName + "'));\n", new UTF8Encoding(false));
+                    File.WriteAllText(Path.Combine(projectDir, "package.json"), "{\n  \"name\": \"" + rawName.ToLowerInvariant().Replace(' ', '-') + "\",\n  \"version\": \"0.1.0\",\n  \"type\": \"module\"\n}\n", new UTF8Encoding(false));
+                }
+                else if (template == "web")
+                {
+                    File.WriteAllText(Path.Combine(projectDir, "index.html"), "<!doctype html>\n<html>\n  <body>\n    <h1>" + rawName + "</h1>\n    <script src=\"app.js\"></script>\n  </body>\n</html>\n", new UTF8Encoding(false));
+                    File.WriteAllText(Path.Combine(projectDir, "app.js"), "console.log('" + rawName + " ready');\n", new UTF8Encoding(false));
+                }
+                else if (Directory.GetFiles(projectDir).Length == 0)
+                {
+                    File.WriteAllText(Path.Combine(projectDir, "README.md"), "# " + rawName + "\n\nCreated in OfflineMesh IDE.\n", new UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteError(stream, 500, "Could not create project: " + ex.Message);
+                return;
+            }
+            HandleWorkspaceList(stream);
+        }
+
+        private void HandleWorkspacePickFolder(NetworkStream stream)
+        {
+            string selected = null;
+            Thread sta = new Thread(delegate()
+            {
+                try
+                {
+                    using (System.Windows.Forms.FolderBrowserDialog dialog = new System.Windows.Forms.FolderBrowserDialog())
+                    {
+                        dialog.Description = "Select a project folder to open in OfflineMesh";
+                        dialog.SelectedPath = _workspaceRoot;
+                        dialog.ShowNewFolderButton = true;
+                        if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(dialog.SelectedPath))
+                        {
+                            selected = dialog.SelectedPath;
+                        }
+                    }
+                }
+                catch
+                {
+                    selected = null;
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+
+            if (string.IsNullOrEmpty(selected))
+            {
+                Dictionary<string, object> cancelled = new Dictionary<string, object>();
+                cancelled["cancelled"] = true;
+                WriteJson(stream, 200, "OK", cancelled, false);
+                return;
+            }
+
+            SetWorkspaceRoot(selected);
+            HandleWorkspaceList(stream);
         }
 
         private void HandleWorkspaceWrite(NetworkStream stream, RequestData request, bool isCreate)

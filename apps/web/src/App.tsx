@@ -34,6 +34,7 @@ import {
 } from './components/NavigatorSidebar';
 import { EditorMinimap } from './components/EditorMinimap';
 import { EditorSettings, EditorSettingsModal } from './components/EditorSettingsModal';
+import { Modal } from './components/Modal';
 import {
   CollaborationPanel,
 } from './components/CollaborationPanel';
@@ -58,11 +59,15 @@ import {
   workspaceStore,
 } from './workspace/store';
 import {
+  DiskWorkspace,
   createDiskFile,
   createDiskFolder,
+  createDiskProject,
   deleteDiskPath,
   fetchBackendHealth,
   listDiskWorkspace,
+  openDiskFolder,
+  pickDiskFolder,
   renameDiskPath,
   writeDiskFile,
 } from './workspace/disk';
@@ -144,6 +149,10 @@ export const App: React.FC = () => {
     [],
   );
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [dialogMode, setDialogMode] = useState<'new-file' | 'new-folder' | 'new-project' | 'open-folder' | null>(null);
+  const [dialogInput, setDialogInput] = useState<string>('');
+  const [dialogError, setDialogError] = useState<string>('');
+  const [projectTemplate, setProjectTemplate] = useState<'empty' | 'python' | 'node' | 'web'>('python');
   const [navigatorTab, setNavigatorTab] = useState<NavigatorTab>('files');
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [paletteInitialQuery, setPaletteInitialQuery] = useState<string>('');
@@ -294,6 +303,9 @@ export const App: React.FC = () => {
       } else if (mod && event.key === '0') {
         event.preventDefault();
         setEditorSettings((s) => ({ ...s, fontSize: 13.5 }));
+      } else if (mod && key === 'o') {
+        event.preventDefault();
+        handleOpenFolder();
       } else if (event.key === 'F5') {
         event.preventDefault();
         void handleRunActiveFile();
@@ -528,11 +540,26 @@ export const App: React.FC = () => {
     [appendLog, openFileTab],
   );
 
+  const applyDiskWorkspaceSnapshot = useCallback(
+    (disk: DiskWorkspace): void => {
+      diskEnabledRef.current = true;
+      diskRootRef.current = disk.root;
+      setDiskRoot(disk.root);
+      setDiskFolders(disk.directories);
+      setTerminalCwd('.');
+      const created = workspaceStore.replaceWorkspaceFiles(disk.files);
+      setOpenTabIds(created[0] ? [created[0].fileId] : []);
+      setActiveFileId(created[0]?.fileId ?? null);
+      appendLog('Workspace', `Opened folder: ${disk.root} (${created.length} file(s))`);
+    },
+    [appendLog],
+  );
+
   const handleCreateFile = useCallback((): void => {
-    const name = window.prompt('New file path (e.g. .env or src/utils/format.py):');
-    if (!name?.trim()) return;
-    void handleCreateFileWithContent(name);
-  }, [handleCreateFileWithContent]);
+    setDialogInput('');
+    setDialogError('');
+    setDialogMode('new-file');
+  }, []);
 
   const refreshDiskFolders = useCallback(async (): Promise<void> => {
     if (!diskEnabledRef.current) return;
@@ -541,27 +568,116 @@ export const App: React.FC = () => {
   }, []);
 
   const handleCreateFolder = useCallback((): void => {
+    setDialogInput('');
+    setDialogError('');
+    setDialogMode('new-folder');
+  }, []);
+
+  const handleNewProject = useCallback((): void => {
+    setDialogInput('');
+    setDialogError('');
+    setProjectTemplate('python');
+    setDialogMode('new-project');
+  }, []);
+
+  const handleOpenFolder = useCallback((): void => {
     void (async () => {
-      const name = window.prompt('New folder path (e.g. src/utils):');
-      if (!name?.trim()) return;
+      const picked = await pickDiskFolder();
+      if (picked) {
+        if ('cancelled' in picked && picked.cancelled) return;
+        if ('root' in picked) {
+          applyDiskWorkspaceSnapshot(picked);
+          return;
+        }
+      }
+      setDialogInput(diskRootRef.current || '');
+      setDialogError('');
+      setDialogMode('open-folder');
+    })();
+  }, [applyDiskWorkspaceSnapshot]);
+
+  const submitWorkspaceDialog = useCallback((): void => {
+    const value = dialogInput.trim();
+    if (!value) {
+      setDialogError('Please enter a value.');
+      return;
+    }
+
+    if (dialogMode === 'new-file') {
+      void handleCreateFileWithContent(value).then((ok) => {
+        if (ok) {
+          setDialogMode(null);
+        } else {
+          setDialogError('Could not create file (check path or duplicate name).');
+        }
+      });
+      return;
+    }
+
+    if (dialogMode === 'new-folder') {
       if (!diskEnabledRef.current) {
-        window.alert('Folders are written to disk only in the desktop app.');
+        setDialogError('Folders are written to disk only when the local backend/desktop app is running.');
         return;
       }
-      try {
-        const result = await createDiskFolder(name.trim());
-        appendLog(
-          'Folder',
-          `Created real folder ${result.path}${result.absolutePath ? ` (${result.absolutePath})` : ''}`,
-        );
-        setDiskFolders((prev) =>
-          prev.includes(result.path) ? prev : [...prev, result.path].sort((a, b) => a.localeCompare(b)),
-        );
-      } catch (error) {
-        window.alert(error instanceof Error ? error.message : 'Could not create folder');
+      void createDiskFolder(value)
+        .then((result) => {
+          appendLog(
+            'Folder',
+            `Created real folder ${result.path}${result.absolutePath ? ` (${result.absolutePath})` : ''}`,
+          );
+          setDiskFolders((prev) =>
+            prev.includes(result.path) ? prev : [...prev, result.path].sort((a, b) => a.localeCompare(b)),
+          );
+          setDialogMode(null);
+        })
+        .catch((err) => {
+          setDialogError(err instanceof Error ? err.message : 'Could not create folder');
+        });
+      return;
+    }
+
+    if (dialogMode === 'new-project') {
+      if (!diskEnabledRef.current) {
+        const starter =
+          projectTemplate === 'python'
+            ? [{ path: 'main.py', content: `def main():\n    print("Hello from ${value}!")\n\nif __name__ == "__main__":\n    main()\n` }]
+            : projectTemplate === 'node'
+              ? [{ path: 'index.ts', content: `console.log("Hello from ${value}!");\n` }]
+              : projectTemplate === 'web'
+                ? [{ path: 'index.html', content: `<h1>${value}</h1>\n` }]
+                : [{ path: 'README.md', content: `# ${value}\n` }];
+        const created = workspaceStore.replaceWorkspaceFiles(starter);
+        setOpenTabIds(created[0] ? [created[0].fileId] : []);
+        setActiveFileId(created[0]?.fileId ?? null);
+        setDialogMode(null);
+        return;
       }
-    })();
-  }, [appendLog]);
+      void createDiskProject({ name: value, template: projectTemplate })
+        .then((disk) => {
+          applyDiskWorkspaceSnapshot(disk);
+          setDialogMode(null);
+        })
+        .catch((err) => {
+          setDialogError(err instanceof Error ? err.message : 'Could not create project');
+        });
+      return;
+    }
+
+    if (dialogMode === 'open-folder') {
+      if (!diskEnabledRef.current) {
+        setDialogError('Open Folder requires the local backend or OfflineMesh Desktop app.');
+        return;
+      }
+      void openDiskFolder(value)
+        .then((disk) => {
+          applyDiskWorkspaceSnapshot(disk);
+          setDialogMode(null);
+        })
+        .catch((err) => {
+          setDialogError(err instanceof Error ? err.message : 'Could not open folder');
+        });
+    }
+  }, [appendLog, applyDiskWorkspaceSnapshot, dialogInput, dialogMode, handleCreateFileWithContent, projectTemplate]);
 
   const handleRenameFile = useCallback(
     async (fileId: FileId, newPath: string): Promise<string | null> => {
@@ -1203,6 +1319,23 @@ export const App: React.FC = () => {
           ),
       },
       {
+        id: 'file-new-project',
+        category: 'File',
+        label: 'New Project…',
+        description: 'Create a new project folder on disk with starter template',
+        keywords: 'project workspace create init',
+        run: handleNewProject,
+      },
+      {
+        id: 'file-open-folder',
+        category: 'File',
+        label: 'Open Folder…',
+        shortcut: 'Ctrl+O',
+        description: 'Open any folder on disk in OfflineMesh',
+        keywords: 'folder directory workspace open',
+        run: handleOpenFolder,
+      },
+      {
         id: 'file-new',
         category: 'File',
         label: 'New File…',
@@ -1444,6 +1577,8 @@ export const App: React.FC = () => {
         items: [
           { id: 'f-new', label: 'New File…', shortcut: 'Ctrl+K', onSelect: handleCreateFile },
           { id: 'f-folder', label: 'New Folder…', onSelect: handleCreateFolder },
+          { id: 'f-project', label: 'New Project…', onSelect: handleNewProject },
+          { id: 'f-open-folder', label: 'Open Folder…', shortcut: 'Ctrl+O', divider: true, onSelect: handleOpenFolder },
           {
             id: 'f-env',
             label: 'New .env File',
@@ -1989,6 +2124,72 @@ export const App: React.FC = () => {
         onThemeChange={setThemeId}
         onUpdateSettings={(patch) => setEditorSettings((prev) => ({ ...prev, ...patch }))}
       />
+      <Modal
+        open={dialogMode !== null}
+        title={
+          dialogMode === 'new-file'
+            ? 'New File'
+            : dialogMode === 'new-folder'
+              ? 'New Folder'
+              : dialogMode === 'new-project'
+                ? 'New Project'
+                : 'Open Folder'
+        }
+        description={
+          dialogMode === 'new-file'
+            ? 'Enter a relative file path (e.g. main.py, .env, or src/utils/app.ts).'
+            : dialogMode === 'new-folder'
+              ? 'Enter a folder path to create on disk (e.g. src/utils).'
+              : dialogMode === 'new-project'
+                ? 'Creates a new project folder under your OfflineMesh directory and opens it.'
+                : 'Enter the full folder path on disk to open in OfflineMesh.'
+        }
+        confirmLabel={
+          dialogMode === 'open-folder'
+            ? 'Open Folder'
+            : dialogMode === 'new-project'
+              ? 'Create Project'
+              : 'Create'
+        }
+        onConfirm={submitWorkspaceDialog}
+        onCancel={() => setDialogMode(null)}
+      >
+        <div className="modal__field">
+          <input
+            type="text"
+            className="modal__input"
+            value={dialogInput}
+            placeholder={
+              dialogMode === 'new-file'
+                ? 'src/main.py'
+                : dialogMode === 'new-folder'
+                  ? 'src/components'
+                  : dialogMode === 'new-project'
+                    ? 'my-awesome-app'
+                    : 'C:\\Users\\tejas\\OfflineMesh'
+            }
+            onChange={(e) => {
+              setDialogInput(e.target.value);
+              setDialogError('');
+            }}
+          />
+          {dialogMode === 'new-project' && (
+            <select
+              className="modal__input"
+              value={projectTemplate}
+              onChange={(e) =>
+                setProjectTemplate(e.target.value as 'empty' | 'python' | 'node' | 'web')
+              }
+            >
+              <option value="python">Python (main.py + requirements.txt)</option>
+              <option value="node">TypeScript / Node (index.ts + package.json)</option>
+              <option value="web">Web (index.html + app.js)</option>
+              <option value="empty">Empty Project (README.md)</option>
+            </select>
+          )}
+          {dialogError && <div className="modal__error">{dialogError}</div>}
+        </div>
+      </Modal>
     </div>
   );
 };

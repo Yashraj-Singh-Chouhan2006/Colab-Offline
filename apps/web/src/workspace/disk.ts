@@ -90,3 +90,23 @@ export async function renameDiskPath(
 export async function deleteDiskPath(path: string): Promise<{ path: string; deleted: boolean }> {
   return postJson('/api/v1/workspace/file/delete', { path });
 }
+
+export async function openDiskFolder(path: string): Promise<DiskWorkspace> {
+  return postJson('/api/v1/workspace/open', { path });
+}
+
+export async function createDiskProject(params: {
+  name: string;
+  template?: 'empty' | 'python' | 'node' | 'web';
+  parentDir?: string;
+}): Promise<DiskWorkspace> {
+  return postJson('/api/v1/workspace/project/create', params);
+}
+
+export async function pickDiskFolder(): Promise<(DiskWorkspace & { cancelled?: false }) | { cancelled: true } | null> {
+  try {
+    return await postJson('/api/v1/workspace/pick-folder', {});
+  } catch {
+    return null;
+  }
+}

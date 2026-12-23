@@ -607,7 +607,11 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
   });
 
   // --- Local Development Terminal Runner (disabled in production) ---
+  let activeWorkspaceRoot: string | null = null;
   const resolveWorkspaceRoot = (): string => {
+    if (activeWorkspaceRoot && fs.existsSync(activeWorkspaceRoot)) {
+      return activeWorkspaceRoot;
+    }
     let dir = process.cwd();
     for (let i = 0; i < 4; i += 1) {
       if (fs.existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
@@ -655,8 +659,7 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
   const toRelativeWorkspacePath = (rootDir: string, full: string): string =>
     path.relative(rootDir, full).replace(/\\/g, '/');
 
-  app.get('/api/v1/workspace/files', async () => {
-    const rootDir = resolveWorkspaceRoot();
+  const readWorkspaceSnapshot = (rootDir: string) => {
     const files: Array<{ path: string; content: string; size: number }> = [];
     const directories: string[] = [];
     const walk = (dir: string, depth: number): void => {
@@ -695,6 +698,52 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     files.sort((a, b) => a.path.localeCompare(b.path));
     directories.sort((a, b) => a.localeCompare(b));
     return { root: rootDir, files, directories };
+  };
+
+  app.get('/api/v1/workspace/files', async () => {
+    return readWorkspaceSnapshot(resolveWorkspaceRoot());
+  });
+
+  app.post('/api/v1/workspace/open', async (request, reply) => {
+    const body = request.body as { path?: string } | undefined;
+    const raw = body?.path?.trim();
+    if (!raw) {
+      return reply.code(400).send({ error: 'Folder path is required' });
+    }
+    const target = resolveTerminalDir(raw, resolveWorkspaceRoot());
+    if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+      return reply.code(404).send({ error: `Folder not found: ${target}` });
+    }
+    activeWorkspaceRoot = target;
+    return readWorkspaceSnapshot(target);
+  });
+
+  app.post('/api/v1/workspace/project/create', async (request, reply) => {
+    const body = request.body as { name?: string; parentDir?: string; template?: string } | undefined;
+    const name = body?.name?.trim();
+    if (!name || /[<>:"/\\|?*]/.test(name)) {
+      return reply.code(400).send({ error: 'Valid project name is required' });
+    }
+    const baseParent = body?.parentDir?.trim()
+      ? resolveTerminalDir(body.parentDir.trim(), resolveWorkspaceRoot())
+      : path.join(os.homedir(), 'OfflineMesh');
+    const projectDir = path.resolve(baseParent, name);
+    fs.mkdirSync(projectDir, { recursive: true });
+    const tpl = (body?.template ?? '').toLowerCase();
+    if (tpl === 'python') {
+      fs.writeFileSync(path.join(projectDir, 'main.py'), `def main():\n    print("Hello from ${name}!")\n\nif __name__ == "__main__":\n    main()\n`, 'utf8');
+      fs.writeFileSync(path.join(projectDir, 'requirements.txt'), '# Add Python dependencies here\n', 'utf8');
+    } else if (tpl === 'node' || tpl === 'typescript') {
+      fs.writeFileSync(path.join(projectDir, 'index.ts'), `export function greet(name: string): string {\n  return \`Hello, \${name}!\`;\n}\n\nconsole.log(greet('${name}'));\n`, 'utf8');
+      fs.writeFileSync(path.join(projectDir, 'package.json'), JSON.stringify({ name: name.toLowerCase().replace(/\s+/g, '-'), version: '0.1.0', type: 'module' }, null, 2) + '\n', 'utf8');
+    } else if (tpl === 'web') {
+      fs.writeFileSync(path.join(projectDir, 'index.html'), `<!doctype html>\n<html>\n  <body>\n    <h1>${name}</h1>\n    <script src="app.js"></script>\n  </body>\n</html>\n`, 'utf8');
+      fs.writeFileSync(path.join(projectDir, 'app.js'), `console.log('${name} ready');\n`, 'utf8');
+    } else if (fs.readdirSync(projectDir).length === 0) {
+      fs.writeFileSync(path.join(projectDir, 'README.md'), `# ${name}\n\nCreated in OfflineMesh IDE.\n`, 'utf8');
+    }
+    activeWorkspaceRoot = projectDir;
+    return readWorkspaceSnapshot(projectDir);
   });
 
   app.post('/api/v1/workspace/file/create', async (request, reply) => {

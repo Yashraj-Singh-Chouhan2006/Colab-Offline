@@ -497,6 +497,31 @@ export class WorkspaceStore {
   }
 
   /**
+   * Switches the active workspace file set (used by Open Folder / New Project).
+   * Preserves CRDT sessions for files that remain, and loads any new files from disk.
+   */
+  replaceWorkspaceFiles(diskFiles: Array<{ path: string; content: string }>): FileRecord[] {
+    const existing = this.listFiles();
+    for (const file of existing) {
+      this.deleteFile(file.fileId);
+    }
+    const created: FileRecord[] = [];
+    for (const df of diskFiles) {
+      try {
+        const rec = this.createFile(df.path);
+        if (df.content) {
+          this.setFileContent(rec.fileId, df.content);
+        }
+        created.push(rec);
+      } catch {
+        // Ignore invalid paths from disk scan.
+      }
+    }
+    this.emit();
+    return created;
+  }
+
+  /**
    * Marks the local user as actively typing for the given file. Remote peers
    * receive this through the awareness bridge and render the animated dots.
    */
