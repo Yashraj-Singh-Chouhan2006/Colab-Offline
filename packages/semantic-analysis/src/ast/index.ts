@@ -34,6 +34,8 @@ export interface MemberSignatureInfo {
   signature: string;
   startLine: number;
   endLine: number;
+  /** Deterministic hash of the full member source text (signature + body). */
+  contentHash?: string;
 }
 
 export type DeclarationKind =
@@ -56,6 +58,8 @@ export interface DeclarationInfo {
   returnType?: string;
   members?: MemberSignatureInfo[];
   initializerKind?: string;
+  /** Deterministic hash of the full declaration source text (signature + body/initializer). */
+  contentHash?: string;
 }
 
 export interface ImportInfo {
@@ -85,6 +89,12 @@ export interface IdentifierReference {
   column: number;
   isCallExpression: boolean;
   argumentCount?: number;
+  /** True when the call uses a spread argument, so static arity cannot be proven. */
+  hasSpreadArgument?: boolean;
+  /** True for `obj.method()` style calls where `name` is a member name, not a local binding. */
+  isMemberCall?: boolean;
+  /** Identifier text of the receiver for member calls (e.g. `obj` in `obj.method()`). */
+  memberObject?: string;
   enclosingDeclaration?: string;
 }
 
@@ -102,29 +112,48 @@ export interface ParsedFileAnalysis {
   unsupportedConstructs: string[];
 }
 
-const SUPPORTED_LANGUAGES = new Set(['typescript', 'javascript', 'ts', 'tsx', 'js', 'jsx']);
+const SUPPORTED_LANGUAGES = new Set([
+  'typescript',
+  'javascript',
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+]);
+const SUPPORTED_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs']);
+
+function getExtension(filePath: string): string | undefined {
+  const base = filePath.replace(/\\/g, '/').split('/').pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return undefined;
+  return base.slice(dot + 1).toLowerCase();
+}
 
 export function isSupportedLanguage(language: string, filePath?: string): boolean {
   const norm = language.toLowerCase().trim();
-  if (SUPPORTED_LANGUAGES.has(norm)) return true;
-  if (filePath) {
-    const ext = filePath.split('.').pop()?.toLowerCase();
-    if (ext && ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) {
-      return true;
-    }
+  const ext = filePath ? getExtension(filePath) : undefined;
+  if (ext && !SUPPORTED_EXTENSIONS.has(ext)) {
+    // A known non-JS/TS extension cannot be treated as JS/TS solely because a language label says so.
+    return false;
   }
+  if (SUPPORTED_LANGUAGES.has(norm)) return true;
+  if (norm === '' && ext && SUPPORTED_EXTENSIONS.has(ext)) return true;
   return false;
 }
 
 function getScriptKind(language: string, filePath: string): ts.ScriptKind {
-  const ext = filePath.split('.').pop()?.toLowerCase();
+  const ext = getExtension(filePath);
   if (ext === 'tsx') return ts.ScriptKind.TSX;
   if (ext === 'jsx') return ts.ScriptKind.JSX;
   if (ext === 'js' || ext === 'mjs' || ext === 'cjs') return ts.ScriptKind.JS;
   if (ext === 'ts') return ts.ScriptKind.TS;
 
   const norm = language.toLowerCase().trim();
-  if (norm === 'javascript' || norm === 'js') return ts.ScriptKind.JS;
+  if (norm === 'javascript' || norm === 'js' || norm === 'mjs' || norm === 'cjs') {
+    return ts.ScriptKind.JS;
+  }
   if (norm === 'jsx') return ts.ScriptKind.JSX;
   if (norm === 'tsx') return ts.ScriptKind.TSX;
   return ts.ScriptKind.TS;
@@ -167,6 +196,25 @@ function formatParamSignature(params: ParameterInfo[]): string {
     .join(', ');
 }
 
+/**
+ * Deterministic 64-bit FNV-1a-like hash (two 32-bit lanes) used to compare
+ * declaration contents without retaining duplicate source text in every AST
+ * summary. This is a content fingerprint, not a cryptographic hash.
+ */
+function hashContent(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 function getLineSpan(node: ts.Node, sourceFile: ts.SourceFile): { startLine: number; endLine: number } {
   const start = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
   const end = sourceFile.getLineAndCharacterOfPosition(node.getEnd());
@@ -184,6 +232,7 @@ function extractClassMembers(
 
   for (const member of classNode.members) {
     const span = getLineSpan(member, sourceFile);
+    const contentHash = hashContent(member.getText(sourceFile));
     const modifiers = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined;
     const isStatic = Boolean(modifiers?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword));
     let visibility: MemberSignatureInfo['visibility'];
@@ -200,6 +249,7 @@ function extractClassMembers(
         isStatic: false,
         parameters: params,
         signature: `constructor(${formatParamSignature(params)})`,
+        contentHash,
         ...span,
       });
     } else if (ts.isMethodDeclaration(member)) {
@@ -214,6 +264,7 @@ function extractClassMembers(
         parameters: params,
         returnType,
         signature: `${isStatic ? 'static ' : ''}${name}(${formatParamSignature(params)})${returnType ? `: ${returnType}` : ''}`,
+        contentHash,
         ...span,
       });
     } else if (ts.isPropertyDeclaration(member)) {
@@ -226,6 +277,7 @@ function extractClassMembers(
         isStatic,
         returnType: typeAnn,
         signature: `${isStatic ? 'static ' : ''}${name}${member.questionToken ? '?' : ''}${typeAnn ? `: ${typeAnn}` : ''}`,
+        contentHash,
         ...span,
       });
     } else if (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) {
@@ -241,6 +293,7 @@ function extractClassMembers(
         parameters: params,
         returnType,
         signature: `${kind === 'getter' ? 'get ' : 'set '}${name}(${formatParamSignature(params)})${returnType ? `: ${returnType}` : ''}`,
+        contentHash,
         ...span,
       });
     }
@@ -250,10 +303,84 @@ function extractClassMembers(
 }
 
 /**
+ * Bounded cache of parsed file analyses. Parsed analyses are treated as
+ * immutable by the semantic-analysis package; the cache makes repeated
+ * three-way/cross-file analysis over unchanged files cheap for medium/large
+ * projects while bounding memory growth.
+ */
+const MAX_PARSE_CACHE_ENTRIES = 512;
+const parseCache = new Map<string, ParsedFileAnalysis>();
+
+export function clearParseCache(): void {
+  parseCache.clear();
+}
+
+export function getParseCacheSize(): number {
+  return parseCache.size;
+}
+
+type SourceFileWithParseDiagnostics = ts.SourceFile & {
+  parseDiagnostics?: readonly ts.Diagnostic[];
+};
+
+/**
+ * Returns syntactic diagnostics using the parser's direct diagnostics when
+ * available, with a public-API fallback (transpileModule) if the internal
+ * property is absent in a future TypeScript version.
+ */
+function getParseDiagnostics(
+  sourceFile: ts.SourceFile,
+  filePath: string,
+  content: string,
+): readonly ts.Diagnostic[] {
+  const internal = (sourceFile as SourceFileWithParseDiagnostics).parseDiagnostics;
+  if (Array.isArray(internal)) return internal;
+
+  const ext = getExtension(filePath);
+  const jsx =
+    ext === 'tsx'
+      ? ts.JsxEmit.ReactJSX
+      : ext === 'jsx'
+        ? ts.JsxEmit.Preserve
+        : undefined;
+  const transpiled = ts.transpileModule(content, {
+    fileName: filePath,
+    reportDiagnostics: true,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      allowJs: true,
+      ...(jsx !== undefined ? { jsx } : {}),
+    },
+  });
+  return (transpiled.diagnostics ?? []).filter(
+    (d) => d.category === ts.DiagnosticCategory.Error,
+  );
+}
+
+/**
  * Parses a JS/TS file deterministically using the TypeScript Compiler API.
  * Extracts syntax diagnostics, declarations, signatures, imports, exports, and identifier references.
  */
 export function parseSourceFile(params: {
+  fileId: FileId;
+  filePath: string;
+  language: string;
+  content: string;
+}): ParsedFileAnalysis {
+  const cacheKey = `${params.fileId}\u0000${params.filePath}\u0000${params.language}\u0000${params.content}`;
+  const cached = parseCache.get(cacheKey);
+  if (cached) return cached;
+
+  const result = parseSourceFileUncached(params);
+  if (parseCache.size >= MAX_PARSE_CACHE_ENTRIES) {
+    const oldestKey = parseCache.keys().next().value;
+    if (oldestKey !== undefined) parseCache.delete(oldestKey);
+  }
+  parseCache.set(cacheKey, result);
+  return result;
+}
+
+function parseSourceFileUncached(params: {
   fileId: FileId;
   filePath: string;
   language: string;
@@ -287,10 +414,7 @@ export function parseSourceFile(params: {
     scriptKind,
   );
 
-  // Extract parseDiagnostics from internal TypeScript SourceFile property if present
-  const parseDiagnosticsRaw =
-    (sourceFile as ts.SourceFile & { parseDiagnostics?: ts.DiagnosticWithLocation[] })
-      .parseDiagnostics ?? [];
+  const parseDiagnosticsRaw = getParseDiagnostics(sourceFile, filePath, content);
 
   const diagnostics: SyntaxDiagnostic[] = parseDiagnosticsRaw.map((d) => {
     const pos = d.start !== undefined
@@ -380,9 +504,19 @@ export function parseSourceFile(params: {
             ...span,
           });
         }
+      } else if (stmt.exportClause && ts.isNamespaceExport(stmt.exportClause)) {
+        exports.push({
+          name: stmt.exportClause.name.text,
+          localName: '*',
+          isDefault: false,
+          isReExport: true,
+          moduleSpecifier,
+          ...span,
+        });
       } else if (isReExport) {
         exports.push({
           name: '*',
+          localName: '*',
           isDefault: false,
           isReExport: true,
           moduleSpecifier,
@@ -420,6 +554,7 @@ export function parseSourceFile(params: {
         parameters: params,
         returnType,
         signature,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -449,6 +584,7 @@ export function parseSourceFile(params: {
         isDefaultExport,
         members,
         signature,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -501,6 +637,7 @@ export function parseSourceFile(params: {
           returnType,
           initializerKind,
           signature,
+          contentHash: hashContent(decl.getText(sourceFile)),
           ...span,
         });
         if (exported) {
@@ -523,6 +660,7 @@ export function parseSourceFile(params: {
         exported,
         isDefaultExport: false,
         signature: `interface ${name}`,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -538,6 +676,7 @@ export function parseSourceFile(params: {
         exported,
         isDefaultExport: false,
         signature: `type ${name} = ${stmt.type.getText(sourceFile)}`,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -553,6 +692,7 @@ export function parseSourceFile(params: {
         exported,
         isDefaultExport: false,
         signature: `enum ${name}`,
+        contentHash: hashContent(stmt.getText(sourceFile)),
         ...span,
       });
       if (exported) {
@@ -562,18 +702,54 @@ export function parseSourceFile(params: {
     }
   }
 
+  // Mark the local declaration targeted by `export default foo;` so cross-file
+  // default-import arity/symbol checks can resolve it.
+  for (const exp of exports) {
+    if (exp.isDefault && !exp.isReExport && exp.localName) {
+      for (const decl of declarations) {
+        if (decl.name === exp.localName) {
+          decl.isDefaultExport = true;
+        }
+      }
+    }
+  }
+
   // Walk AST to collect identifier references, call expressions, and unsupported dynamic constructs
-  function visit(node: ts.Node, enclosingDeclaration?: string): void {
+  function visit(
+    node: ts.Node,
+    enclosingDeclaration?: string,
+    currentClass?: string,
+  ): void {
     let nextEnclosing = enclosingDeclaration;
+    let nextClass = currentClass;
     if (ts.isFunctionDeclaration(node) && node.name) {
       nextEnclosing = node.name.text;
     } else if (ts.isClassDeclaration(node) && node.name) {
       nextEnclosing = node.name.text;
+      nextClass = node.name.text;
+    } else if (ts.isClassExpression(node) && node.name) {
+      nextEnclosing = node.name.text;
+      nextClass = node.name.text;
+    } else if (
+      (ts.isMethodDeclaration(node) ||
+        ts.isMethodSignature(node) ||
+        ts.isGetAccessorDeclaration(node) ||
+        ts.isSetAccessorDeclaration(node)) &&
+      node.name &&
+      (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) || ts.isNumericLiteral(node.name))
+    ) {
+      const memberName = node.name.getText(sourceFile);
+      nextEnclosing = currentClass ? `${currentClass}.${memberName}` : memberName;
     } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
       nextEnclosing = node.name.text;
     }
 
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Function') {
+      unsupportedConstructs.add('new Function() constructor detected; static semantic guarantees do not hold.');
+    }
+
     if (ts.isCallExpression(node)) {
+      const hasSpreadArgument = node.arguments.some((arg) => ts.isSpreadElement(arg));
       // Detect dynamic import() or require() with non-literal
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         unsupportedConstructs.add('Dynamic import() expression detected; cross-file target may be unresolved.');
@@ -594,6 +770,7 @@ export function parseSourceFile(params: {
           column: pos.character + 1,
           isCallExpression: true,
           argumentCount: node.arguments.length,
+          hasSpreadArgument,
           enclosingDeclaration: nextEnclosing,
         });
       } else if (ts.isPropertyAccessExpression(node.expression)) {
@@ -604,21 +781,47 @@ export function parseSourceFile(params: {
           column: pos.character + 1,
           isCallExpression: true,
           argumentCount: node.arguments.length,
+          hasSpreadArgument,
+          isMemberCall: true,
+          memberObject: ts.isIdentifier(node.expression.expression)
+            ? node.expression.expression.text
+            : undefined,
           enclosingDeclaration: nextEnclosing,
         });
       }
     } else if (ts.isIdentifier(node)) {
       const parent = node.parent;
       const isDeclName =
-        (ts.isFunctionDeclaration(parent) && parent.name === node) ||
-        (ts.isClassDeclaration(parent) && parent.name === node) ||
+        ((ts.isFunctionDeclaration(parent) ||
+          ts.isFunctionExpression(parent) ||
+          ts.isClassDeclaration(parent) ||
+          ts.isClassExpression(parent) ||
+          ts.isInterfaceDeclaration(parent) ||
+          ts.isTypeAliasDeclaration(parent) ||
+          ts.isEnumDeclaration(parent) ||
+          ts.isModuleDeclaration(parent)) &&
+          parent.name === node) ||
         (ts.isVariableDeclaration(parent) && parent.name === node) ||
         (ts.isParameter(parent) && parent.name === node) ||
+        (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) ||
+        (ts.isMethodDeclaration(parent) && parent.name === node) ||
+        (ts.isMethodSignature(parent) && parent.name === node) ||
+        (ts.isPropertyDeclaration(parent) && parent.name === node) ||
+        (ts.isPropertySignature(parent) && parent.name === node) ||
+        (ts.isPropertyAssignment(parent) && parent.name === node) ||
+        (ts.isGetAccessorDeclaration(parent) && parent.name === node) ||
+        (ts.isSetAccessorDeclaration(parent) && parent.name === node) ||
+        (ts.isEnumMember(parent) && parent.name === node) ||
+        (ts.isTypeParameterDeclaration(parent) && parent.name === node) ||
         (ts.isImportSpecifier(parent) && (parent.name === node || parent.propertyName === node)) ||
         (ts.isImportClause(parent) && parent.name === node) ||
         (ts.isNamespaceImport(parent) && parent.name === node) ||
+        (ts.isNamespaceExport(parent) && parent.name === node) ||
         (ts.isExportSpecifier(parent) && (parent.name === node || parent.propertyName === node)) ||
-        (ts.isPropertyAccessExpression(parent) && parent.name === node);
+        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+        (ts.isQualifiedName(parent) && parent.right === node) ||
+        (ts.isLabeledStatement(parent) && parent.label === node) ||
+        ((ts.isBreakStatement(parent) || ts.isContinueStatement(parent)) && parent.label === node);
 
       const isDirectCallCallee =
         ts.isCallExpression(parent) && parent.expression === node;
@@ -635,7 +838,7 @@ export function parseSourceFile(params: {
       }
     }
 
-    ts.forEachChild(node, (child) => visit(child, nextEnclosing));
+    ts.forEachChild(node, (child) => visit(child, nextEnclosing, nextClass));
   }
 
   visit(sourceFile);

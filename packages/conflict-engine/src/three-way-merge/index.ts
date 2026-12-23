@@ -52,14 +52,49 @@ function splitLines(text: string): string[] {
   return text.replace(/\r\n/g, '\n').split('\n');
 }
 
+function detectEol(text: string, fallback: string): string {
+  if (text.includes('\r\n')) return '\r\n';
+  if (text.includes('\n')) return '\n';
+  return fallback;
+}
+
+function preferredEol(baseContent: string, localContent: string, remoteContent: string): string {
+  const baseEol = detectEol(baseContent, '\n');
+  if (localContent !== baseContent) return detectEol(localContent, baseEol);
+  if (remoteContent !== baseContent) return detectEol(remoteContent, baseEol);
+  return baseEol;
+}
+
+function applyEol(text: string, eol: string): string {
+  return eol === '\n' ? text : text.replace(/\n/g, eol);
+}
+
 /**
  * Computes deterministic line-level diff hunks from `baseText` to `candidateText`
  * using a Myers/LCS dynamic-programming table with prefix/suffix trimming.
  */
 export function computeLineDiffHunks(baseText: string, candidateText: string): DiffHunk[] {
+  if (baseText === candidateText) return [];
   const normBase = baseText.replace(/\r\n/g, '\n');
   const normCand = candidateText.replace(/\r\n/g, '\n');
-  if (normBase === normCand) return [];
+  if (normBase === normCand) {
+    // Line-ending-only change: surface it as a replace hunk rather than
+    // pretending nothing changed.
+    const lines = splitLines(normBase);
+    return [
+      {
+        kind: 'replace',
+        baseStartLine: lines.length > 0 ? 1 : 0,
+        baseEndLine: lines.length,
+        baseIndexStart: 0,
+        baseIndexEnd: lines.length,
+        candidateStartLine: lines.length > 0 ? 1 : 0,
+        candidateEndLine: lines.length,
+        baseLines: lines,
+        candidateLines: [...lines],
+      },
+    ];
+  }
 
   const a = splitLines(normBase);
   const b = splitLines(normCand);
@@ -213,12 +248,13 @@ export function hunksOverlap(a: DiffHunk, b: DiffHunk): boolean {
     return a.baseIndexStart === b.baseIndexStart;
   }
   if (a.kind === 'insert') {
-    // Insertion at baseIndexStart overlaps a delete/replace [b.baseIndexStart, b.baseIndexEnd)
-    // if it falls strictly inside or on its boundary.
-    return a.baseIndexStart >= b.baseIndexStart && a.baseIndexStart <= b.baseIndexEnd;
+    // An insertion at the start or end boundary of a delete/replace [start, end)
+    // can be applied before/after that hunk deterministically. Only an insertion
+    // strictly inside a replaced/deleted base range is ambiguous.
+    return a.baseIndexStart > b.baseIndexStart && a.baseIndexStart < b.baseIndexEnd;
   }
   if (b.kind === 'insert') {
-    return b.baseIndexStart >= a.baseIndexStart && b.baseIndexStart <= a.baseIndexEnd;
+    return b.baseIndexStart > a.baseIndexStart && b.baseIndexStart < a.baseIndexEnd;
   }
   return a.baseIndexStart < b.baseIndexEnd && b.baseIndexStart < a.baseIndexEnd;
 }
@@ -235,27 +271,57 @@ function hunksEqual(a: DiffHunk, b: DiffHunk): boolean {
   return a.candidateLines.every((line, idx) => line === b.candidateLines[idx]);
 }
 
+function isModuleDeclarationStart(trimmed: string): boolean {
+  return (
+    /^import\b/.test(trimmed) ||
+    /^export\s+type\s*\{/.test(trimmed) ||
+    /^export\s*\{/.test(trimmed) ||
+    /^export\s*\*/.test(trimmed) ||
+    /^export\b[^;]*\bfrom\b/.test(trimmed)
+  );
+}
+
+/**
+ * Counts leading blank lines and module import/re-export lines, including
+ * simple multi-line brace blocks such as `import {\n  a,\n} from './a';`.
+ */
+function leadingModuleLineCount(lines: string[]): number {
+  let idx = 0;
+  let inBraceBlock = false;
+  let sawModuleLine = false;
+  while (idx < lines.length) {
+    const trimmed = lines[idx].trim();
+    if (inBraceBlock) {
+      sawModuleLine = true;
+      if (trimmed.includes('}')) inBraceBlock = false;
+      idx += 1;
+      continue;
+    }
+    if (trimmed === '') {
+      idx += 1;
+      continue;
+    }
+    if (!isModuleDeclarationStart(trimmed)) break;
+    sawModuleLine = true;
+    if ((trimmed.startsWith('import') || trimmed.startsWith('export')) && trimmed.includes('{') && !trimmed.includes('}')) {
+      inBraceBlock = true;
+    }
+    idx += 1;
+  }
+  return sawModuleLine ? idx : 0;
+}
+
 function isImportOnlyInsert(hunk: DiffHunk): boolean {
   if (hunk.kind !== 'insert' || hunk.candidateLines.length === 0) return false;
-  return hunk.candidateLines.every((line) => {
-    const trimmed = line.trim();
-    return trimmed === '' || trimmed.startsWith('import ');
-  });
+  const count = leadingModuleLineCount(hunk.candidateLines);
+  return count === hunk.candidateLines.length;
 }
 
 function splitLeadingImports(hunk: DiffHunk): { imports: string[]; rest: string[] } {
-  let idx = 0;
-  while (idx < hunk.candidateLines.length) {
-    const trimmed = hunk.candidateLines[idx].trim();
-    if (trimmed === '' || trimmed.startsWith('import ')) {
-      idx += 1;
-    } else {
-      break;
-    }
-  }
+  const count = leadingModuleLineCount(hunk.candidateLines);
   return {
-    imports: hunk.candidateLines.slice(0, idx),
-    rest: hunk.candidateLines.slice(idx),
+    imports: hunk.candidateLines.slice(0, count),
+    rest: hunk.candidateLines.slice(count),
   };
 }
 
@@ -269,44 +335,46 @@ export function performThreeWayMerge(
   localContent: string,
   remoteContent: string,
 ): ThreeWayMergeResult {
-  const normBase = baseContent.replace(/\r\n/g, '\n');
-  const normLocal = localContent.replace(/\r\n/g, '\n');
-  const normRemote = remoteContent.replace(/\r\n/g, '\n');
-
-  if (normLocal === normRemote) {
+  // Fast paths compare the original text so line-ending-only edits are not
+  // silently normalized away.
+  if (localContent === remoteContent) {
     return {
       hasTextConflict: false,
-      mergedContent: normLocal,
-      localHunks: computeLineDiffHunks(normBase, normLocal),
-      remoteHunks: computeLineDiffHunks(normBase, normRemote),
+      mergedContent: localContent,
+      localHunks: computeLineDiffHunks(baseContent, localContent),
+      remoteHunks: computeLineDiffHunks(baseContent, remoteContent),
       overlappingConflicts: [],
-      nonOverlappingApplied: normLocal !== normBase,
+      nonOverlappingApplied: localContent !== baseContent,
     };
   }
-  if (normLocal === normBase) {
+  if (localContent === baseContent) {
     return {
       hasTextConflict: false,
-      mergedContent: normRemote,
+      mergedContent: remoteContent,
       localHunks: [],
-      remoteHunks: computeLineDiffHunks(normBase, normRemote),
+      remoteHunks: computeLineDiffHunks(baseContent, remoteContent),
       overlappingConflicts: [],
       nonOverlappingApplied: true,
     };
   }
-  if (normRemote === normBase) {
+  if (remoteContent === baseContent) {
     return {
       hasTextConflict: false,
-      mergedContent: normLocal,
-      localHunks: computeLineDiffHunks(normBase, normLocal),
+      mergedContent: localContent,
+      localHunks: computeLineDiffHunks(baseContent, localContent),
       remoteHunks: [],
       overlappingConflicts: [],
       nonOverlappingApplied: true,
     };
   }
 
+  const normBase = baseContent.replace(/\r\n/g, '\n');
+  const normLocal = localContent.replace(/\r\n/g, '\n');
+  const normRemote = remoteContent.replace(/\r\n/g, '\n');
+  const outputEol = preferredEol(baseContent, localContent, remoteContent);
   const baseLines = splitLines(normBase);
-  const localHunks = computeLineDiffHunks(normBase, normLocal);
-  const remoteHunks = computeLineDiffHunks(normBase, normRemote);
+  const localHunks = computeLineDiffHunks(baseContent, localContent);
+  const remoteHunks = computeLineDiffHunks(baseContent, remoteContent);
 
   const overlappingConflicts: ThreeWayMergeHunkConflict[] = [];
   const mergedHunks: Array<{ hunk: DiffHunk; source: 'local' | 'remote' }> = [];
@@ -426,7 +494,7 @@ export function performThreeWayMerge(
 
   return {
     hasTextConflict: false,
-    mergedContent: resultLines.join('\n'),
+    mergedContent: applyEol(resultLines.join('\n'), outputEol),
     localHunks,
     remoteHunks,
     overlappingConflicts: [],

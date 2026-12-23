@@ -39,8 +39,8 @@ export interface RecoveryResult {
   resolvedAt: string;
 }
 
-export function buildRecoverableCopyPath(filePath: string, suffix = 'remote-copy'): string {
-  const lastSlash = filePath.lastIndexOf('/');
+function formatRecoverableCopyPath(filePath: string, suffix: string): string {
+  const lastSlash = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
   const dir = lastSlash >= 0 ? filePath.slice(0, lastSlash + 1) : '';
   const fileName = lastSlash >= 0 ? filePath.slice(lastSlash + 1) : filePath;
   const dotIdx = fileName.lastIndexOf('.');
@@ -49,6 +49,34 @@ export function buildRecoverableCopyPath(filePath: string, suffix = 'remote-copy
   }
   return `${dir}${fileName}.${suffix}`;
 }
+
+/**
+ * Builds a recoverable-copy path such as `src/file.remote-copy.ts`. When
+ * `existingPaths` contains that path (or the caller already holds a copy),
+ * deterministically picks `remote-copy-2`, `remote-copy-3`, ... instead of
+ * silently overwriting an existing file.
+ */
+export function buildRecoverableCopyPath(
+  filePath: string,
+  suffix = 'remote-copy',
+  existingPaths?: Iterable<string>,
+): string {
+  const existing = existingPaths ? new Set(existingPaths) : undefined;
+  const first = formatRecoverableCopyPath(filePath, suffix);
+  if (!existing || !existing.has(first)) return first;
+  let counter = 2;
+  while (existing.has(formatRecoverableCopyPath(filePath, `${suffix}-${counter}`))) {
+    counter += 1;
+  }
+  return formatRecoverableCopyPath(filePath, `${suffix}-${counter}`);
+}
+
+const VALID_RESOLUTION_STRATEGIES: ReadonlySet<ResolutionStrategy> = new Set([
+  'keep_local',
+  'keep_remote',
+  'manual_merge',
+  'keep_both',
+]);
 
 /**
  * Applies a non-destructive conflict resolution strategy while preserving
@@ -64,6 +92,8 @@ export function applyResolutionStrategy(params: {
   strategy: ResolutionStrategy;
   actorId: UserId;
   manualMergedContent?: string;
+  /** Paths already present in the workspace, used to avoid keep_both copy collisions. */
+  existingPaths?: Iterable<string>;
 }): RecoveryResult {
   const {
     conflictId,
@@ -75,7 +105,17 @@ export function applyResolutionStrategy(params: {
     strategy,
     actorId,
     manualMergedContent,
+    existingPaths,
   } = params;
+
+  if (!VALID_RESOLUTION_STRATEGIES.has(strategy)) {
+    throw new Error(
+      `Unsupported resolution strategy: ${String(strategy)}. Expected keep_local, keep_remote, manual_merge, or keep_both.`,
+    );
+  }
+  if (manualMergedContent !== undefined && typeof manualMergedContent !== 'string') {
+    throw new Error('manualMergedContent must be a string when provided.');
+  }
 
   let resolvedContent: string;
   let recoverableCopy: RecoverableCopy | undefined;
@@ -96,10 +136,12 @@ export function applyResolutionStrategy(params: {
     case 'keep_both':
       resolvedContent = localContent;
       recoverableCopy = {
-        filePath: buildRecoverableCopyPath(filePath),
+        filePath: buildRecoverableCopyPath(filePath, 'remote-copy', existingPaths),
         content: remoteContent,
       };
       break;
+    default:
+      throw new Error(`Unsupported resolution strategy: ${String(strategy)}`);
   }
 
   return {
