@@ -677,10 +677,78 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       suggestion = suggestion.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, '');
       return { suggestion };
     } catch {
-      return { suggestion: '' };
+    return { suggestion: '' };
     } finally {
       clearTimeout(timeout);
     }
+  });
+
+  // --- WebRTC Short-Code Signaling Relay (15-min TTL, in-memory) ---
+  const collabInvites = new Map<
+    string,
+    { code: string; offerSdp: string; answerSdp: string | null; expiresAt: number }
+  >();
+
+  const pruneExpiredInvites = () => {
+    const now = Date.now();
+    for (const [k, v] of collabInvites.entries()) {
+      if (v.expiresAt <= now) collabInvites.delete(k);
+    }
+  };
+
+  app.post('/api/v1/collab/invites', async (request, reply) => {
+    pruneExpiredInvites();
+    const body = request.body as { offerSdp?: string };
+    if (!body?.offerSdp || typeof body.offerSdp !== 'string') {
+      return reply.code(400).send({ error: 'offerSdp is required' });
+    }
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    for (let i = 0; i < 6; i += 1) {
+      code += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    collabInvites.set(code, {
+      code,
+      offerSdp: body.offerSdp,
+      answerSdp: null,
+      expiresAt: Date.now() + 15 * 60_000,
+    });
+    return reply.code(201).send({ code, expiresInSeconds: 900 });
+  });
+
+  app.get('/api/v1/collab/invites/:code', async (request, reply) => {
+    pruneExpiredInvites();
+    const { code } = request.params as { code: string };
+    const invite = collabInvites.get(code.trim().toUpperCase());
+    if (!invite) {
+      return reply.code(404).send({ error: 'Invite code not found or expired' });
+    }
+    return { code: invite.code, offerSdp: invite.offerSdp };
+  });
+
+  app.post('/api/v1/collab/invites/:code/answer', async (request, reply) => {
+    pruneExpiredInvites();
+    const { code } = request.params as { code: string };
+    const invite = collabInvites.get(code.trim().toUpperCase());
+    if (!invite) {
+      return reply.code(404).send({ error: 'Invite code not found or expired' });
+    }
+    const body = request.body as { answerSdp?: string };
+    if (!body?.answerSdp || typeof body.answerSdp !== 'string') {
+      return reply.code(400).send({ error: 'answerSdp is required' });
+    }
+    invite.answerSdp = body.answerSdp;
+    return { ok: true };
+  });
+
+  app.get('/api/v1/collab/invites/:code/answer', async (request, reply) => {
+    pruneExpiredInvites();
+    const { code } = request.params as { code: string };
+    const invite = collabInvites.get(code.trim().toUpperCase());
+    if (!invite) {
+      return reply.code(404).send({ error: 'Invite code not found or expired' });
+    }
+    return { ready: invite.answerSdp !== null, answerSdp: invite.answerSdp };
   });
 
   // --- Local Development Terminal Runner (disabled in production) ---
