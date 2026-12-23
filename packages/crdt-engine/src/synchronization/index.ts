@@ -29,6 +29,41 @@ export interface CollaborativeAwareness {
   off(event: 'change' | 'update', handler: (...args: unknown[]) => void): void;
 }
 
+export interface AwarenessDelta {
+  added: number[];
+  updated: number[];
+  removed: number[];
+}
+
+export function areAwarenessStatesEqual(a: unknown, b: unknown): boolean {
+  return isDeeplyEqual(a, b);
+}
+
+function isDeeplyEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!isDeeplyEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRecord);
+  const bKeys = Object.keys(bRecord);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bRecord, key)) return false;
+    if (!isDeeplyEqual(aRecord[key], bRecord[key])) return false;
+  }
+  return true;
+}
+
 /**
  * Minimal in-memory Awareness implementation compatible with `y-codemirror.next`.
  * Used before a remote HocuspocusProvider attaches or when operating offline.
@@ -54,16 +89,19 @@ export class LocalAwareness implements CollaborativeAwareness {
     if (state === null) {
       this.states.delete(this.clientID);
       if (existed) {
-        this.emit({ added: [], updated: [], removed: [this.clientID] });
+        this.emit({ added: [], updated: [], removed: [this.clientID] }, 'local');
       }
       return;
     }
     this.states.set(this.clientID, { ...state });
-    this.emit({
-      added: existed ? [] : [this.clientID],
-      updated: existed ? [this.clientID] : [],
-      removed: [],
-    });
+    this.emit(
+      {
+        added: existed ? [] : [this.clientID],
+        updated: existed ? [this.clientID] : [],
+        removed: [],
+      },
+      'local',
+    );
   }
 
   setLocalStateField(field: string, value: unknown): void {
@@ -73,6 +111,48 @@ export class LocalAwareness implements CollaborativeAwareness {
 
   getStates(): Map<number, Record<string, unknown>> {
     return new Map(this.states);
+  }
+
+  /**
+   * Reconciles mirrored remote peer states with the authoritative snapshot from a
+   * provider Awareness instance. Emits exact `{ added, updated, removed }` deltas
+   * with a `'remote'` origin so local-change forwarders do not echo them back.
+   * Never overwrites the local client's own state.
+   */
+  applyRemoteStates(remoteStates: Map<number, Record<string, unknown>>): AwarenessDelta {
+    const delta: AwarenessDelta = { added: [], updated: [], removed: [] };
+
+    const nextIds = new Set<number>();
+    remoteStates.forEach((state, id) => {
+      if (id === this.clientID) return;
+      if (state && typeof state === 'object') nextIds.add(id);
+    });
+
+    for (const id of Array.from(this.states.keys())) {
+      if (id === this.clientID) continue;
+      if (!nextIds.has(id)) {
+        this.states.delete(id);
+        delta.removed.push(id);
+      }
+    }
+
+    remoteStates.forEach((state, id) => {
+      if (id === this.clientID) return;
+      if (!state || typeof state !== 'object') return;
+      const existed = this.states.has(id);
+      if (!existed) {
+        this.states.set(id, { ...state });
+        delta.added.push(id);
+      } else if (!isDeeplyEqual(this.states.get(id), state)) {
+        this.states.set(id, { ...state });
+        delta.updated.push(id);
+      }
+    });
+
+    if (delta.added.length > 0 || delta.updated.length > 0 || delta.removed.length > 0) {
+      this.emit(delta, 'remote');
+    }
+    return delta;
   }
 
   on(event: 'change' | 'update', handler: (...args: unknown[]) => void): void {
@@ -89,9 +169,9 @@ export class LocalAwareness implements CollaborativeAwareness {
     this.listeners.get('update')?.clear();
   }
 
-  private emit(delta: { added: number[]; updated: number[]; removed: number[] }): void {
-    this.listeners.get('change')?.forEach((handler) => handler(delta, 'local'));
-    this.listeners.get('update')?.forEach((handler) => handler(delta, 'local'));
+  private emit(delta: AwarenessDelta, origin: 'local' | 'remote'): void {
+    this.listeners.get('change')?.forEach((handler) => handler(delta, origin));
+    this.listeners.get('update')?.forEach((handler) => handler(delta, origin));
   }
 }
 
@@ -189,7 +269,7 @@ export function deriveSyncState(params: {
     return params.pendingUpdates > 0 ? 'offline_pending' : 'local_saved';
   }
   if (params.isSyncing) return 'syncing';
-  if (params.pendingUpdates === 0 && params.serverAcked) return 'fully_synced';
+  if (params.pendingUpdates === 0 && params.serverAcked === true) return 'fully_synced';
   if (params.pendingUpdates === 0 && params.localPersisted && params.serverAcked === undefined) {
     return 'local_saved';
   }

@@ -1,4 +1,8 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
@@ -600,6 +604,228 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     });
     if (!resolved) return reply.code(404).send({ error: 'Conflict not found' });
     return resolved;
+  });
+
+  // --- Local Development Terminal Runner (disabled in production) ---
+  const resolveWorkspaceRoot = (): string => {
+    let dir = process.cwd();
+    for (let i = 0; i < 4; i += 1) {
+      if (fs.existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
+        return dir;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return process.cwd();
+  };
+
+  app.post('/api/v1/terminal/exec', async (request, reply) => {
+    if (process.env.NODE_ENV === 'production') {
+      return reply.code(403).send({ error: 'Terminal execution is disabled in production' });
+    }
+    const body = request.body as {
+      command?: string;
+      cwd?: string;
+      ideFiles?: Array<{ path: string; content: string }>;
+    } | undefined;
+    const command = body?.command?.trim();
+    if (!command) {
+      return reply.code(400).send({ error: 'Command is required' });
+    }
+
+    const rootDir = resolveWorkspaceRoot();
+    const requestedCwd = body?.cwd ? path.resolve(rootDir, body.cwd) : rootDir;
+    const safeCwd =
+      requestedCwd.startsWith(rootDir) && fs.existsSync(requestedCwd) && fs.statSync(requestedCwd).isDirectory()
+        ? requestedCwd
+        : rootDir;
+
+    // If the user references an in-browser IDE file (e.g. `python app.py` or `node foo.js`)
+    // that doesn't exist on disk in safeCwd, materialize IDE files into a temp sandbox dir.
+    let execCwd = safeCwd;
+    if (Array.isArray(body?.ideFiles) && body.ideFiles.length > 0) {
+      const referencedIdeFile = body.ideFiles.find((f) => {
+        const clean = f.path.replace(/\\/g, '/');
+        const base = path.posix.basename(clean);
+        const onDisk = fs.existsSync(path.join(safeCwd, clean));
+        return !onDisk && (command.includes(clean) || command.includes(base));
+      });
+      if (referencedIdeFile) {
+        const sandboxDir = path.join(os.tmpdir(), 'offlinemesh-ide-sandbox');
+        fs.mkdirSync(sandboxDir, { recursive: true });
+        for (const f of body.ideFiles) {
+          const target = path.resolve(sandboxDir, f.path);
+          if (!target.startsWith(sandboxDir)) continue;
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, f.content, 'utf8');
+        }
+        execCwd = sandboxDir;
+      }
+    }
+
+    // Handle `cd <dir>` directly so directory state persists across commands.
+    const cdMatch = /^cd(?:\s+(.+))?$/i.exec(command);
+    if (cdMatch) {
+      const targetArg = cdMatch[1]?.trim().replace(/^["']|["']$/g, '') ?? '';
+      if (!targetArg || targetArg === '~') {
+        return { exitCode: 0, stdout: '', stderr: '', cwd: rootDir, relativeCwd: '.' };
+      }
+      const nextDir = path.resolve(safeCwd, targetArg);
+      if (!nextDir.startsWith(rootDir)) {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: 'cd: cannot navigate outside workspace root',
+          cwd: safeCwd,
+          relativeCwd: path.relative(rootDir, safeCwd) || '.',
+        };
+      }
+      if (!fs.existsSync(nextDir) || !fs.statSync(nextDir).isDirectory()) {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: `cd: no such directory: ${targetArg}`,
+          cwd: safeCwd,
+          relativeCwd: path.relative(rootDir, safeCwd) || '.',
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        cwd: nextDir,
+        relativeCwd: path.relative(rootDir, nextDir) || '.',
+      };
+    }
+
+    return await new Promise((resolve) => {
+      const isWin = process.platform === 'win32';
+      const child = isWin
+        ? spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+            cwd: execCwd,
+            env: process.env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        : spawn('/bin/sh', ['-c', command], {
+            cwd: execCwd,
+            env: process.env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+
+      const MAX_BYTES = 64 * 1024;
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const finish = (exitCode: number): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          exitCode,
+          stdout,
+          stderr,
+          cwd: safeCwd,
+          relativeCwd: path.relative(rootDir, safeCwd) || '.',
+        });
+      };
+
+      const timer = setTimeout(() => {
+        child.kill();
+        stderr += '\n[Process timed out after 30s]';
+        finish(124);
+      }, 30_000);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdout.length < MAX_BYTES) {
+          stdout += chunk.toString('utf8').slice(0, MAX_BYTES - stdout.length);
+        }
+      });
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderr.length < MAX_BYTES) {
+          stderr += chunk.toString('utf8').slice(0, MAX_BYTES - stderr.length);
+        }
+      });
+
+      child.on('error', (err) => {
+        stderr += err.message;
+        finish(1);
+      });
+
+      child.on('close', (code) => {
+        finish(code ?? 0);
+      });
+    });
+  });
+
+  app.post('/api/v1/terminal/run-file', async (request, reply) => {
+    if (process.env.NODE_ENV === 'production') {
+      return reply.code(403).send({ error: 'Code execution is disabled in production' });
+    }
+    const body = request.body as { path?: string; content?: string } | undefined;
+    const filePath = body?.path?.trim();
+    const content = body?.content ?? '';
+    if (!filePath) {
+      return reply.code(400).send({ error: 'File path is required' });
+    }
+
+    const sandboxDir = path.join(os.tmpdir(), 'offlinemesh-ide-sandbox');
+    const targetFile = path.resolve(sandboxDir, filePath);
+    if (!targetFile.startsWith(sandboxDir)) {
+      return reply.code(400).send({ error: 'Invalid file path' });
+    }
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(targetFile, content, 'utf8');
+
+    const ext = path.extname(filePath).toLowerCase();
+    let cmd = '';
+    let args: string[] = [];
+    if (ext === '.py') {
+      cmd = 'python';
+      args = [targetFile];
+    } else if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+      cmd = 'node';
+      args = [targetFile];
+    } else if (ext === '.ts' || ext === '.tsx') {
+      const tsxBin = path.join(resolveWorkspaceRoot(), 'node_modules', '.bin', process.platform === 'win32' ? 'tsx.cmd' : 'tsx');
+      cmd = fs.existsSync(tsxBin) ? tsxBin : 'npx';
+      args = fs.existsSync(tsxBin) ? [targetFile] : ['tsx', targetFile];
+    } else {
+      return {
+        exitCode: 0,
+        stdout: `Saved ${filePath} (${content.length} bytes). Direct runner supports .py, .js, .ts files.`,
+        stderr: '',
+      };
+    }
+
+    return await new Promise((resolve) => {
+      const child = spawn(cmd, args, {
+        cwd: sandboxDir,
+        env: process.env,
+        shell: process.platform === 'win32' && cmd.endsWith('.cmd'),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const done = (exitCode: number) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ exitCode, stdout, stderr });
+      };
+      const timer = setTimeout(() => {
+        child.kill();
+        stderr += '\n[Timed out after 15s]';
+        done(124);
+      }, 15_000);
+      child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8'); });
+      child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+      child.on('error', (err) => { stderr += err.message; done(1); });
+      child.on('close', (code) => done(code ?? 0));
+    });
   });
 
   return app;

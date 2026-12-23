@@ -1,5 +1,5 @@
 import * as Y from 'yjs';
-import { FileId, ProjectId, SyncState } from '@offlinemesh/contracts';
+import { DurablePersistAck, FileId, ProjectId, SyncState } from '@offlinemesh/contracts';
 import {
   RevisionSnapshot,
   captureRevisionSnapshot,
@@ -7,12 +7,14 @@ import {
   getCollaborativeFileDocName,
   getFileText,
 } from '../document/index.js';
+import { WorkspaceManifest } from '../manifest/index.js';
 import {
   CollaborativeAwareness,
   ConnectionStatus,
   LocalAwareness,
   ReconnectPolicyOptions,
   ReconnectScheduler,
+  areAwarenessStatesEqual,
   deriveSyncState,
 } from '../synchronization/index.js';
 
@@ -30,6 +32,7 @@ export interface HocuspocusProviderConfig {
   onAuthenticated?: () => void;
   onAuthenticationFailed?: (data: { reason?: string }) => void;
   onAwarenessUpdate?: (data: { states: unknown }) => void;
+  onStateless?: (data: { payload: string }) => void;
 }
 
 /**
@@ -38,8 +41,11 @@ export interface HocuspocusProviderConfig {
 export interface HocuspocusProviderLike {
   readonly isSynced: boolean;
   readonly awareness: CollaborativeAwareness | null;
+  /** Mutable provider configuration exposed by `@hocuspocus/provider` (and test doubles). */
+  configuration?: { token?: TokenProvider; [key: string]: unknown };
   connect?: () => void;
   disconnect?: () => void;
+  setToken?: (token: TokenProvider) => void;
   setAwarenessField?: (field: string, value: unknown) => void;
   destroy: () => void;
 }
@@ -89,6 +95,7 @@ export interface CollaborativeFileStatus {
   pendingUpdates: number;
   reconnectAttempt: number;
   lastServerAckAt?: string;
+  lastStateHash?: string;
   lastSyncedAt?: string;
 }
 
@@ -101,6 +108,11 @@ export interface CollaborativeUserPresence {
 export interface OpenCollaborativeFileOptions {
   projectId: ProjectId;
   fileId: FileId;
+  /**
+   * Optional authoritative document name from `FileSessionResponse` (Contract Freeze v1.1).
+   * Falls back to `getCollaborativeFileDocName(projectId, fileId)` when omitted.
+   */
+  documentName?: string;
   wsUrl?: string;
   token?: TokenProvider;
   onStatus?: (status: CollaborativeFileStatus) => void;
@@ -135,13 +147,73 @@ export interface CollaborativeFileHandle {
   captureSnapshot: () => RevisionSnapshot;
   /**
    * Records an explicit durable backend acknowledgement.
-   * Only calling this (with `durable: true`) allows `syncState` to become `fully_synced`.
+   * Accepts either a Contract Freeze v1.1 `DurablePersistAck` or the legacy
+   * `Partial<ServerAcknowledgement>`. Only a durable acknowledgement allows
+   * `syncState` to become `fully_synced`.
    */
-  markServerAcknowledged: (ack?: Partial<ServerAcknowledgement>) => void;
+  markServerAcknowledged: (ack?: Partial<ServerAcknowledgement> | DurablePersistAck) => void;
+  /**
+   * Replaces the provider token (for example after a JWT refresh), clears any
+   * `authenticationError`, resets reconnect backoff, and triggers reconnection.
+   */
+  updateToken: (newToken: TokenProvider) => void;
   destroy: () => Promise<void>;
 }
 
 const LOCAL_PERSISTENCE_ORIGIN = 'offlinemesh:local-persistence';
+
+/**
+ * Transaction origins that never represent a genuine local user edit:
+ * local persistence restoration and remote sync providers.
+ */
+const NON_LOCAL_ORIGIN_PATTERNS: RegExp[] = [
+  /^y-indexeddb/i,
+  /indexeddb/i,
+  /persistence/i,
+  /local-checkpoint-restore/i,
+  /remote/i,
+  /server/i,
+  /provider/i,
+  /hocuspocus/i,
+];
+
+function isNonLocalUpdateOrigin(session: InternalSession, origin: unknown): boolean {
+  if (origin === null || origin === undefined) return false;
+  if (origin === LOCAL_PERSISTENCE_ORIGIN) return true;
+  if (origin === session.provider || origin === session.persistence) return true;
+  if (session.nonLocalOrigins.has(origin)) return true;
+
+  if (typeof origin === 'string') {
+    if (origin.length === 0) return false;
+    return NON_LOCAL_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin));
+  }
+
+  if (typeof origin === 'object') {
+    const ctorName =
+      (origin as { constructor?: { name?: string } }).constructor?.name ?? '';
+    if (/IndexeddbPersistence|HocuspocusProvider|Provider|Persistence/i.test(ctorName)) {
+      return true;
+    }
+    // Structural detection for provider / persistence handles (e.g. test doubles)
+    // that may apply remote/persistence updates before being registered above.
+    const candidate = origin as Record<string, unknown>;
+    if ('isSynced' in candidate || 'awareness' in candidate || 'whenSynced' in candidate) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isDurablePersistAck(ack: unknown): ack is DurablePersistAck {
+  if (!ack || typeof ack !== 'object') return false;
+  const candidate = ack as Partial<DurablePersistAck>;
+  return (
+    typeof candidate.documentName === 'string' ||
+    typeof candidate.stateHash === 'string' ||
+    typeof candidate.persistedAt === 'string'
+  );
+}
 
 interface InternalSession {
   documentName: string;
@@ -155,7 +227,10 @@ interface InternalSession {
   snapshotListeners: Set<(snapshot: RevisionSnapshot) => void>;
   persistence: LocalPersistenceHandle | null;
   provider: HocuspocusProviderLike | null;
+  providerConfig: HocuspocusProviderConfig | null;
+  providerInitializing: boolean;
   providerAwarenessUnsub: (() => void) | null;
+  nonLocalOrigins: Set<unknown>;
   reconnectScheduler: ReconnectScheduler;
   whenLocalLoaded: Promise<boolean>;
   updateHandler: (update: Uint8Array, origin: unknown) => void;
@@ -320,88 +395,204 @@ function bridgeProviderAwareness(
     session.providerAwarenessUnsub = null;
   }
 
-  const syncFromRemote = (): void => {
-    const localState = remoteAwareness.getLocalState();
-    if (localState) {
-      session.awareness.setLocalState(localState);
+  const localClientId = session.awareness.clientID;
+  const remoteClientId = (remoteAwareness as { clientID?: unknown }).clientID;
+
+  const mirrorRemoteStates = (): void => {
+    try {
+      const states = remoteAwareness.getStates();
+      const remoteStates = new Map<number, Record<string, unknown>>();
+      const localState = session.awareness.getLocalState();
+      states.forEach((state, clientId) => {
+        if (clientId === localClientId) return;
+        // When a provider Awareness uses a different client ID, avoid echoing the
+        // local state we just forwarded to it back as a remote peer. Genuinely
+        // distinct remote presence at that ID is still mirrored.
+        if (
+          typeof remoteClientId === 'number' &&
+          clientId === remoteClientId &&
+          localState !== null &&
+          areAwarenessStatesEqual(state, localState)
+        ) {
+          return;
+        }
+        if (state && typeof state === 'object') {
+          remoteStates.set(clientId, state);
+        }
+      });
+      session.awareness.applyRemoteStates(remoteStates);
+    } catch {
+      // Never let awareness mirroring failures break editing.
     }
   };
 
-  const handler = (): void => {
-    syncFromRemote();
+  const forwardLocalState = (...args: unknown[]): void => {
+    // Ignore mirrored remote states to avoid echoing them back to the provider.
+    if (args[1] === 'remote') return;
+    try {
+      const localState = session.awareness.getLocalState();
+      remoteAwareness.setLocalState(localState);
+    } catch {
+      // Never let awareness forwarding failures break editing.
+    }
   };
 
-  remoteAwareness.on('change', handler);
-  session.providerAwarenessUnsub = () => {
-    remoteAwareness.off('change', handler);
+  const remoteChangeHandler = (): void => {
+    mirrorRemoteStates();
   };
+  const remoteUpdateHandler = (): void => {
+    mirrorRemoteStates();
+  };
+
+  remoteAwareness.on('change', remoteChangeHandler);
+  remoteAwareness.on('update', remoteUpdateHandler);
+  session.awareness.on('change', forwardLocalState);
+
+  // Seed the provider with the current local presence (user metadata, cursor, etc.)
+  const initialLocalState = session.awareness.getLocalState();
+  if (initialLocalState !== null) {
+    try {
+      remoteAwareness.setLocalState(initialLocalState);
+    } catch {
+      // Ignore provider awareness write failures.
+    }
+  }
+  // Mirror any remote states already known to the provider.
+  mirrorRemoteStates();
+
+  session.providerAwarenessUnsub = () => {
+    remoteAwareness.off('change', remoteChangeHandler);
+    remoteAwareness.off('update', remoteUpdateHandler);
+    session.awareness.off('change', forwardLocalState);
+  };
+}
+
+function detachProviderAwareness(session: InternalSession): void {
+  if (session.providerAwarenessUnsub) {
+    session.providerAwarenessUnsub();
+    session.providerAwarenessUnsub = null;
+  }
+}
+
+function applyTokenToProvider(session: InternalSession, token: TokenProvider): void {
+  if (session.providerConfig) {
+    session.providerConfig.token = token;
+  }
+  const provider = session.provider;
+  if (!provider) return;
+  if (typeof provider.setToken === 'function') {
+    try {
+      provider.setToken(token);
+    } catch {
+      // Fall through to direct configuration update.
+    }
+  }
+  if (provider.configuration && typeof provider.configuration === 'object') {
+    try {
+      provider.configuration.token = token;
+    } catch {
+      // Configuration may be frozen in some provider builds.
+    }
+  }
 }
 
 function startRemoteSync(session: InternalSession): void {
   if (session.destroyed || !session.wsUrl) return;
-  if (session.provider) return;
+  if (session.provider || session.providerInitializing) return;
 
   const factory = session.providerFactory ?? defaultHocuspocusProviderFactory;
+  session.providerInitializing = true;
   session.status.connectionStatus = 'connecting';
   recomputeAndEmitStatus(session);
 
+  const config: HocuspocusProviderConfig = {
+    url: session.wsUrl,
+    name: session.documentName,
+    document: session.doc,
+    token: session.token,
+    onStatus: ({ status }) => {
+      if (session.destroyed) return;
+      session.status.connectionStatus = status;
+      recomputeAndEmitStatus(session);
+    },
+    onConnect: () => {
+      if (session.destroyed) return;
+      session.status.connectionStatus = 'connected';
+      session.status.reconnectAttempt = 0;
+      session.reconnectScheduler.reset();
+      recomputeAndEmitStatus(session);
+    },
+    onAuthenticated: () => {
+      if (session.destroyed) return;
+      session.status.authenticated = true;
+      session.status.authenticationError = undefined;
+      recomputeAndEmitStatus(session);
+    },
+    onAuthenticationFailed: ({ reason }) => {
+      if (session.destroyed) return;
+      session.status.authenticated = false;
+      session.status.authenticationError = reason ?? 'Authentication failed';
+      session.status.connectionStatus = 'disconnected';
+      session.status.isSynced = false;
+      // Pause automatic retries until the caller supplies a fresh token.
+      session.reconnectScheduler.reset();
+      session.status.reconnectAttempt = 0;
+      recomputeAndEmitStatus(session);
+    },
+    onSynced: ({ state }) => {
+      if (session.destroyed) return;
+      session.status.isSynced = state;
+      if (state) {
+        session.status.lastSyncedAt = new Date().toISOString();
+        // Do NOT set serverAcked = true purely on client sync event;
+        // durable persistence requires explicit server ack.
+      }
+      recomputeAndEmitStatus(session);
+    },
+    onDisconnect: () => {
+      if (session.destroyed) return;
+      session.status.connectionStatus = 'disconnected';
+      session.status.isSynced = false;
+      recomputeAndEmitStatus(session);
+      scheduleReconnect(session);
+    },
+    onStateless: ({ payload }) => {
+      if (session.destroyed || typeof payload !== 'string') return;
+      try {
+        const parsed = JSON.parse(payload) as unknown;
+        if (
+          isDurablePersistAck(parsed) &&
+          parsed.documentName === session.documentName &&
+          typeof parsed.stateHash === 'string' &&
+          parsed.stateHash.length > 0
+        ) {
+          session.status.pendingUpdates = 0;
+          session.status.serverAcked = true;
+          session.status.lastStateHash = parsed.stateHash;
+          session.status.lastServerAckAt = parsed.persistedAt ?? new Date().toISOString();
+          recomputeAndEmitStatus(session);
+        }
+      } catch {
+        // Ignore non-JSON or unrelated stateless messages.
+      }
+    },
+  };
+  session.providerConfig = config;
+
   void Promise.resolve()
-    .then(() =>
-      factory({
-        url: session.wsUrl as string,
-        name: session.documentName,
-        document: session.doc,
-        token: session.token,
-        onStatus: ({ status }) => {
-          if (session.destroyed) return;
-          session.status.connectionStatus = status;
-          recomputeAndEmitStatus(session);
-        },
-        onConnect: () => {
-          if (session.destroyed) return;
-          session.status.connectionStatus = 'connected';
-          session.status.reconnectAttempt = 0;
-          session.reconnectScheduler.reset();
-          recomputeAndEmitStatus(session);
-        },
-        onAuthenticated: () => {
-          if (session.destroyed) return;
-          session.status.authenticated = true;
-          session.status.authenticationError = undefined;
-          recomputeAndEmitStatus(session);
-        },
-        onAuthenticationFailed: ({ reason }) => {
-          if (session.destroyed) return;
-          session.status.authenticated = false;
-          session.status.authenticationError = reason ?? 'Authentication failed';
-          session.status.connectionStatus = 'disconnected';
-          recomputeAndEmitStatus(session);
-        },
-        onSynced: ({ state }) => {
-          if (session.destroyed) return;
-          session.status.isSynced = state;
-          if (state) {
-            session.status.lastSyncedAt = new Date().toISOString();
-            // Do NOT set serverAcked = true purely on client sync event;
-            // durable persistence requires explicit server ack.
-          }
-          recomputeAndEmitStatus(session);
-        },
-        onDisconnect: () => {
-          if (session.destroyed) return;
-          session.status.connectionStatus = 'disconnected';
-          session.status.isSynced = false;
-          recomputeAndEmitStatus(session);
-          scheduleReconnect(session);
-        },
-      }),
-    )
+    .then(() => factory(config))
     .then((provider) => {
+      session.providerInitializing = false;
       if (session.destroyed) {
-        provider.destroy();
+        try {
+          provider.destroy();
+        } catch {
+          // Ignore teardown error after session destruction.
+        }
         return;
       }
       session.provider = provider;
+      session.nonLocalOrigins.add(provider);
       if (provider.awareness) {
         bridgeProviderAwareness(session, provider.awareness);
       }
@@ -410,6 +601,7 @@ function startRemoteSync(session: InternalSession): void {
       }
     })
     .catch(() => {
+      session.providerInitializing = false;
       if (session.destroyed) return;
       session.status.connectionStatus = 'disconnected';
       session.status.isSynced = false;
@@ -447,6 +639,51 @@ function scheduleReconnect(session: InternalSession): void {
   }
 }
 
+function reconnectWithToken(session: InternalSession, newToken: TokenProvider): void {
+  if (session.destroyed) return;
+  session.token = newToken;
+  applyTokenToProvider(session, newToken);
+  session.status.authenticationError = undefined;
+  session.status.authenticated = false;
+  session.status.reconnectAttempt = 0;
+  session.reconnectScheduler.reset();
+  recomputeAndEmitStatus(session);
+
+  if (!session.wsUrl) return;
+
+  if (session.provider && typeof session.provider.connect === 'function') {
+    session.status.connectionStatus = 'connecting';
+    recomputeAndEmitStatus(session);
+    try {
+      session.provider.connect();
+    } catch {
+      scheduleReconnect(session);
+    }
+    return;
+  }
+
+  if (session.provider) {
+    detachProviderAwareness(session);
+    try {
+      session.provider.destroy();
+    } catch {
+      // Ignore provider teardown error before re-creating it.
+    }
+    session.provider = null;
+    session.providerConfig = null;
+    startRemoteSync(session);
+    return;
+  }
+
+  if (session.status.localLoaded) {
+    startRemoteSync(session);
+  } else {
+    void session.whenLocalLoaded.then(() => {
+      if (!session.destroyed) startRemoteSync(session);
+    });
+  }
+}
+
 async function teardownSession(session: InternalSession): Promise<void> {
   if (session.destroyPromise) return session.destroyPromise;
   session.destroyed = true;
@@ -454,10 +691,7 @@ async function teardownSession(session: InternalSession): Promise<void> {
   session.doc.off('update', session.updateHandler);
 
   session.destroyPromise = (async () => {
-    if (session.providerAwarenessUnsub) {
-      session.providerAwarenessUnsub();
-      session.providerAwarenessUnsub = null;
-    }
+    detachProviderAwareness(session);
 
     if (session.provider) {
       try {
@@ -467,6 +701,8 @@ async function teardownSession(session: InternalSession): Promise<void> {
       }
       session.provider = null;
     }
+    session.providerConfig = null;
+    session.nonLocalOrigins.clear();
 
     if (session.persistence) {
       try {
@@ -503,7 +739,10 @@ async function teardownSession(session: InternalSession): Promise<void> {
 export function openCollaborativeFile(
   options: OpenCollaborativeFileOptions,
 ): CollaborativeFileHandle {
-  const documentName = getCollaborativeFileDocName(options.projectId, options.fileId);
+  const documentName =
+    typeof options.documentName === 'string' && options.documentName.trim().length > 0
+      ? options.documentName
+      : getCollaborativeFileDocName(options.projectId, options.fileId);
 
   let session = activeSessions.get(documentName);
   if (!session) {
@@ -532,11 +771,15 @@ export function openCollaborativeFile(
 
     const updateHandler = (_update: Uint8Array, origin: unknown): void => {
       if (session?.destroyed) return;
-      if (origin === LOCAL_PERSISTENCE_ORIGIN) return;
       if (!session) return;
-      session.status.pendingUpdates += 1;
-      session.status.serverAcked = false;
-      recomputeAndEmitStatus(session);
+
+      const isGenuineLocalEdit = !isNonLocalUpdateOrigin(session, origin);
+      if (isGenuineLocalEdit) {
+        session.status.pendingUpdates += 1;
+        session.status.serverAcked = false;
+        session.status.lastStateHash = undefined;
+        recomputeAndEmitStatus(session);
+      }
 
       if (session.snapshotListeners.size > 0) {
         const snapshot = captureRevisionSnapshot({
@@ -567,7 +810,10 @@ export function openCollaborativeFile(
       snapshotListeners: new Set(),
       persistence: null,
       provider: null,
+      providerConfig: null,
+      providerInitializing: false,
       providerAwarenessUnsub: null,
+      nonLocalOrigins: new Set<unknown>([LOCAL_PERSISTENCE_ORIGIN, 'y-indexeddb']),
       reconnectScheduler,
       whenLocalLoaded: Promise.resolve(false),
       updateHandler,
@@ -611,6 +857,7 @@ export function openCollaborativeFile(
       },
     });
     session.persistence = persistence;
+    session.nonLocalOrigins.add(persistence);
 
     // Restore local persistence FIRST before starting remote synchronization.
     session.whenLocalLoaded = persistence.whenSynced
@@ -630,6 +877,47 @@ export function openCollaborativeFile(
   }
 
   session.refCount += 1;
+
+  // Support late remote configuration upgrade: first open offline, then a later
+  // open for the same file supplies `wsUrl`/`token` (e.g. after fetching a
+  // FileSessionResponse). Attach the config and start remote sync without
+  // creating a duplicate Y.Doc or provider.
+  let remoteConfigChanged = false;
+  if (options.wsUrl && session.wsUrl !== options.wsUrl) {
+    session.wsUrl = options.wsUrl;
+    remoteConfigChanged = true;
+  }
+  if (options.token !== undefined && session.token !== options.token) {
+    session.token = options.token;
+    remoteConfigChanged = true;
+  }
+  if (
+    options.providerFactory &&
+    !session.providerFactory &&
+    !session.provider &&
+    !session.providerInitializing
+  ) {
+    session.providerFactory = options.providerFactory;
+  }
+  if (options.user) {
+    session.user = options.user;
+    if (session.awareness.getLocalState() === null) {
+      session.awareness.setLocalStateField('user', options.user);
+    }
+  }
+
+  if (remoteConfigChanged && session.wsUrl && !session.provider && !session.providerInitializing) {
+    const targetSession = session;
+    const startWhenReady = (): void => {
+      if (targetSession.destroyed) return;
+      startRemoteSync(targetSession);
+    };
+    if (targetSession.status.localLoaded) {
+      startWhenReady();
+    } else {
+      void targetSession.whenLocalLoaded.then(startWhenReady);
+    }
+  }
 
   const statusListener = options.onStatus;
   if (statusListener) {
@@ -662,12 +950,41 @@ export function openCollaborativeFile(
       }),
     markServerAcknowledged: (ack) => {
       if (boundSession.destroyed) return;
-      const durable = ack?.durable ?? true;
+      if (!ack) {
+        boundSession.status.pendingUpdates = 0;
+        boundSession.status.serverAcked = true;
+        boundSession.status.lastStateHash = undefined;
+        boundSession.status.lastServerAckAt = new Date().toISOString();
+        recomputeAndEmitStatus(boundSession);
+        return;
+      }
+
+      if (isDurablePersistAck(ack)) {
+        // Contract Freeze v1.1 DurablePersistAck (server persistence watermark).
+        if (ack.documentName && ack.documentName !== boundSession.documentName) {
+          return;
+        }
+        boundSession.status.pendingUpdates = 0;
+        boundSession.status.serverAcked = true;
+        boundSession.status.lastStateHash = ack.stateHash;
+        boundSession.status.lastServerAckAt = ack.persistedAt ?? new Date().toISOString();
+        recomputeAndEmitStatus(boundSession);
+        return;
+      }
+
+      // Backward-compatible Partial<ServerAcknowledgement>.
+      const legacyAck = ack as Partial<ServerAcknowledgement>;
+      const durable = legacyAck.durable ?? true;
       if (!durable) return;
       boundSession.status.pendingUpdates = 0;
       boundSession.status.serverAcked = true;
-      boundSession.status.lastServerAckAt = ack?.ackedAt ?? new Date().toISOString();
+      boundSession.status.lastStateHash = undefined;
+      boundSession.status.lastServerAckAt = legacyAck.ackedAt ?? new Date().toISOString();
       recomputeAndEmitStatus(boundSession);
+    },
+    updateToken: (newToken) => {
+      if (boundSession.destroyed) return;
+      reconnectWithToken(boundSession, newToken);
     },
     destroy: async () => {
       if (released) return;
@@ -692,4 +1009,65 @@ export function openCollaborativeFile(
  */
 export function getActiveCollaborativeSessionCount(): number {
   return activeSessions.size;
+}
+
+export interface OpenProjectManifestOptions {
+  projectId: ProjectId;
+  documentName?: string;
+  wsUrl?: string;
+  token?: TokenProvider;
+  onStatus?: (status: CollaborativeFileStatus) => void;
+  reconnectPolicy?: ReconnectPolicyOptions;
+  persistenceFactory?: LocalPersistenceFactory;
+  providerFactory?: HocuspocusProviderFactory;
+}
+
+export interface ProjectManifestHandle {
+  readonly documentName: string;
+  readonly manifest: WorkspaceManifest;
+  readonly doc: Y.Doc;
+  readonly whenLocalLoaded: Promise<boolean>;
+  getStatus: () => CollaborativeFileStatus;
+  markServerAcknowledged: (ack?: Partial<ServerAcknowledgement> | DurablePersistAck) => void;
+  updateToken: (newToken: TokenProvider) => void;
+  destroy: () => Promise<void>;
+}
+
+/**
+ * Opens an offline-first, Hocuspocus-synchronized `WorkspaceManifest` for a project.
+ * Reuses the exact same local-persistence-first, reconnect, and ack lifecycle as
+ * `openCollaborativeFile()`, keyed by `offlinemesh:project:{projectId}:manifest`.
+ */
+export function openProjectManifest(
+  options: OpenProjectManifestOptions,
+): ProjectManifestHandle {
+  const documentName =
+    typeof options.documentName === 'string' && options.documentName.trim().length > 0
+      ? options.documentName
+      : `offlinemesh:project:${options.projectId}:manifest`;
+
+  const handle = openCollaborativeFile({
+    projectId: options.projectId,
+    fileId: '__manifest__',
+    documentName,
+    wsUrl: options.wsUrl,
+    token: options.token,
+    onStatus: options.onStatus,
+    reconnectPolicy: options.reconnectPolicy,
+    persistenceFactory: options.persistenceFactory,
+    providerFactory: options.providerFactory,
+  });
+
+  const manifest = new WorkspaceManifest(options.projectId, handle.doc);
+
+  return {
+    documentName: handle.documentName,
+    manifest,
+    doc: handle.doc,
+    whenLocalLoaded: handle.whenLocalLoaded,
+    getStatus: handle.getStatus,
+    markServerAcknowledged: handle.markServerAcknowledged,
+    updateToken: handle.updateToken,
+    destroy: handle.destroy,
+  };
 }

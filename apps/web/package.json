@@ -13,6 +13,7 @@
     "@codemirror/lang-javascript": "^6.2.2",
     "@codemirror/state": "^6.5.0",
     "@codemirror/view": "^6.35.0",
+    "@hocuspocus/provider": "2.15.3",
     "@offlinemesh/conflict-engine": "workspace:*",
     "@offlinemesh/contracts": "workspace:*",
     "@offlinemesh/crdt-engine": "workspace:*",

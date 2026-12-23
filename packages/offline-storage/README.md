@@ -17,10 +17,12 @@ Browser-local persistence, storage diagnostics, checkpoint recovery, and offline
   - `isIndexedDBAvailable()`
   - `isQuotaExceededError(error)`
   - `formatStorageError(error)`
-  - `checkStorageAvailability()` — returns `{ available, indexedDBSupported, persisted, quotaBytes?, usageBytes?, usageRatio?, reason? }`
+  - `checkStorageAvailability()` – returns `{ available, indexedDBSupported, persisted, quotaBytes?, usageBytes?, usageRatio?, reason? }`
+  - `isStorageNearQuota(diagnostics, thresholdRatio = 0.85)` – advisory warning check; never deletes data
+  - `DEFAULT_STORAGE_WARNING_THRESHOLD` (`0.85`)
   - `requestDurableBrowserStorage()`
 - **Project & File Metadata**
-  - `OfflineWorkspaceStore` — persists pinned projects and file metadata keyed by immutable `fileId` (`renameFileMetadata` updates path without changing `fileId` or `docName`)
+  - `OfflineWorkspaceStore` – persists pinned projects and file metadata keyed by immutable `fileId` (`renameFileMetadata` updates path without changing `fileId` or `docName`). Includes quota/eviction helpers: `listUnpinnedProjects()`, `evictUnpinnedProject(projectId)` (explicit, never evicts pinned projects or deletes IndexedDB docs), `removeFileMetadata()`, `removeProjectMetadata()`
 - **Checkpoints**
   - `createLocalCheckpoint(docName, doc)`
   - `restoreLocalCheckpoint(doc, checkpoint)`

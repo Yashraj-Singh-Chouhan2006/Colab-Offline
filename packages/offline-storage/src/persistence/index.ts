@@ -15,6 +15,35 @@ export interface StorageDiagnostics {
   reason?: string;
 }
 
+/** Default usage ratio at which callers should warn users about low storage. */
+export const DEFAULT_STORAGE_WARNING_THRESHOLD = 0.85;
+
+/**
+ * Returns true when browser storage usage is at or above the configured warning
+ * threshold. Purely advisory: never triggers deletion of local data.
+ */
+export function isStorageNearQuota(
+  diagnostics: StorageDiagnostics | null | undefined,
+  thresholdRatio: number = DEFAULT_STORAGE_WARNING_THRESHOLD,
+): boolean {
+  if (!diagnostics) return false;
+  let ratio = diagnostics.usageRatio;
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) {
+    if (
+      typeof diagnostics.quotaBytes === 'number' &&
+      diagnostics.quotaBytes > 0 &&
+      typeof diagnostics.usageBytes === 'number' &&
+      Number.isFinite(diagnostics.usageBytes)
+    ) {
+      ratio = diagnostics.usageBytes / diagnostics.quotaBytes;
+    }
+  }
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return false;
+  const threshold = Number.isFinite(thresholdRatio) ? thresholdRatio : DEFAULT_STORAGE_WARNING_THRESHOLD;
+  const clampedThreshold = Math.min(1, Math.max(0, threshold));
+  return ratio >= clampedThreshold;
+}
+
 /**
  * Checks whether an unknown error represents a browser storage quota failure.
  */
