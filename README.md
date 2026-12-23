@@ -1,8 +1,8 @@
-# OfflineMesh (`Colab-Offline`)
+# Colab Offline
 
 > **Code independently while disconnected. Synchronize when connected. Never silently discard a collaborator's acknowledged work.**
 
-OfflineMesh is a browser-based, local-first collaborative code editor for disconnected software teams. Developers edit multi-file projects offline on their own devices; when connectivity returns, replicas exchange Yjs CRDT updates, reconcile project structure via stable file identities and tombstones, and expose potentially unsafe code conflicts for explicit human recovery.
+Colab Offline is a browser-based, local-first collaborative code editor for disconnected software teams. Developers edit multi-file projects offline on their own devices; when connectivity returns, replicas exchange Yjs CRDT updates, reconcile project structure via stable file identities and tombstones, and expose potentially unsafe code conflicts for explicit human recovery.
 
 ## Core Principles
 

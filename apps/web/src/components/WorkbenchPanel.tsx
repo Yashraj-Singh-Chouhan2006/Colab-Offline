@@ -143,7 +143,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
   onRunCommand,
 }) => {
   const [terminalLines, setTerminalLines] = useState<string[]>([
-    'OfflineMesh Terminal (PowerShell) — run any command (ls, cd, git status, node -v, pnpm test) or type "help".',
+    'Colab Offline Terminal (PowerShell) — run any command (ls, cd, git status, node -v, pnpm test) or type "help".',
   ]);
   const [termInput, setTermInput] = useState('');
   const [termBusy, setTermBusy] = useState(false);

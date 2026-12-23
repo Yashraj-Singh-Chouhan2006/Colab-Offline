@@ -1904,6 +1904,7 @@ button {
 
 /* --- VS Code-style CodeMirror Autocomplete Popup --- */
 .cm-tooltip.cm-tooltip-autocomplete {
+  z-index: 9999;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-raised);
@@ -2917,4 +2918,13 @@ button {
 .modal__actions .secondary-button,
 .modal__actions .danger-button {
   padding: 7px 14px;
+}
+
+/* --- Optional Online AI Inline Ghost Text --- */
+.cm-ai-ghost-text {
+  color: var(--text-muted, #64748b);
+  opacity: 0.65;
+  font-style: italic;
+  pointer-events: none;
+  user-select: none;
 }

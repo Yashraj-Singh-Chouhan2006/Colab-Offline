@@ -440,7 +440,7 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
             <span className={`status-dot status-dot--${cloudStatus.state}`} />
           </div>
           <p className="collab-hint">
-            Syncs the active file with the OfflineMesh sync server. Get a room token from the API
+            Syncs the active file with the Colab Offline sync server. Get a room token from the API
             session endpoint or paste an existing token.
           </p>
           <label className="field-label" htmlFor="cloud-url">WebSocket URL</label>

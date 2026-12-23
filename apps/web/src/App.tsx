@@ -10,7 +10,9 @@ import { FileId, SyncState } from '@offlinemesh/contracts';
 import {
   deriveSyncState,
   getCollaborativeFileDocName,
+  getFileText,
 } from '@offlinemesh/crdt-engine';
+import { extractFileSymbols, WorkspaceSymbolItem } from './editor/autocomplete';
 import { ConflictJournal } from '@offlinemesh/conflict-engine';
 import { SyncStatusBadge } from './components/SyncStatusBadge';
 import { CodeEditor, CodeEditorHandle, CursorPosition } from './components/CodeEditor';
@@ -88,6 +90,9 @@ const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   wordWrap: false,
   minimap: true,
   typingEffects: true,
+  autoRecommend: true,
+  groqApiKey: '',
+  groqModel: 'openai/gpt-oss-20b',
 };
 
 function readStoredEditorSettings(): EditorSettings {
@@ -140,7 +145,7 @@ export const App: React.FC = () => {
       id: 'init-1',
       timestamp: new Date().toLocaleTimeString(),
       source: 'CRDT',
-      message: 'OfflineMesh Yjs + IndexedDB workspace initialized.',
+      message: 'Colab Offline Yjs + IndexedDB workspace initialized.',
     },
   ]);
   const [isOnline, setIsOnline] = useState<boolean>(
@@ -670,7 +675,7 @@ export const App: React.FC = () => {
       switch (cmd) {
         case 'help':
           return [
-            'Real Shell + OfflineMesh IDE commands:',
+            'Real Shell + Colab Offline IDE commands:',
             '  <any shell command>  Runs on local machine via API (e.g. node -v, git status, pnpm test, dir)',
             '  ide:files            List in-browser CRDT workspace files',
             '  touch <path>         Create a new file in browser CRDT workspace (e.g. touch .env)',
@@ -842,7 +847,7 @@ export const App: React.FC = () => {
         run: () =>
           handleCreateFileWithContent(
             'README.md',
-            `# OfflineMesh Project\n\nBuilt offline-first with Yjs + IndexedDB.\n`,
+            `# Colab Offline Project\n\nBuilt offline-first with Yjs + IndexedDB.\n`,
           ),
       },
       {
@@ -970,6 +975,16 @@ export const App: React.FC = () => {
         description: 'Toggle keystroke sparks & caret glow while typing',
         keywords: 'fx sparks animation power mode',
         run: () => setTypingEffectsEnabled((prev) => !prev),
+      },
+      {
+        id: 'view-auto-recommend',
+        category: 'View',
+        label: editorSettings.autoRecommend
+          ? 'Disable Auto Recommendations'
+          : 'Enable Auto Recommendations',
+        description: 'Toggle offline snippets, keywords, and cross-file symbol suggestions',
+        keywords: 'autocomplete intellisense suggestions recommendations',
+        run: () => setEditorSettings((s) => ({ ...s, autoRecommend: !s.autoRecommend })),
       },
       {
         id: 'view-collab',
@@ -1275,12 +1290,12 @@ export const App: React.FC = () => {
           },
           {
             id: 'h-about',
-            label: 'About OfflineMesh IDE',
+            label: 'About Colab Offline IDE',
             divider: true,
             onSelect: () => {
               setPanelTab('output');
               setPanelOpen(true);
-              appendLog('Help', 'OfflineMesh IDE — Local-first CRDT collaborative editor powered by Yjs, IndexedDB, and Hocuspocus.');
+              appendLog('Help', 'Colab Offline IDE — Local-first CRDT collaborative editor powered by Yjs, IndexedDB, and Hocuspocus.');
             },
           },
         ],
@@ -1315,8 +1330,8 @@ export const App: React.FC = () => {
       <header className="topbar">
         <div className="topbar__left">
           <div className="brand-mark" aria-hidden="true">
+            <span>C</span>
             <span>O</span>
-            <span>M</span>
           </div>
           <MenuBar groups={menuGroups} />
         </div>
@@ -1329,7 +1344,7 @@ export const App: React.FC = () => {
             title="Quick Open & Command Palette (Ctrl+P / Ctrl+Shift+P)"
           >
             <span className="command-trigger__icon" aria-hidden="true">⌕</span>
-            <span className="command-trigger__label">offlinemesh-demo — Search files or run commands</span>
+            <span className="command-trigger__label">colab-offline — Search files or run commands</span>
             <kbd className="command-trigger__kbd">Ctrl P</kbd>
           </button>
           <TypingIndicator peers={presence} />
@@ -1363,6 +1378,10 @@ export const App: React.FC = () => {
           onSelectSidebarTab={handleSelectSidebarTab}
           typingEffectsEnabled={typingEffectsEnabled}
           onToggleTypingEffects={() => setTypingEffectsEnabled((prev) => !prev)}
+          autoRecommendEnabled={editorSettings.autoRecommend}
+          onToggleAutoRecommend={() =>
+            setEditorSettings((s) => ({ ...s, autoRecommend: !s.autoRecommend }))
+          }
           onOpenSettings={() => setSettingsOpen(true)}
           files={files}
           activeFileId={activeFileId}
@@ -1391,7 +1410,7 @@ export const App: React.FC = () => {
           {activeFile && activeSession ? (
             <>
               <div className="editor-breadcrumbs">
-                <span className="breadcrumbs__folder">offlinemesh-demo</span>
+                <span className="breadcrumbs__folder">colab-offline</span>
                 <span className="breadcrumbs__sep">/</span>
                 <span className="breadcrumbs__file">{activeFile.path}</span>
                 {(() => {
@@ -1440,11 +1459,28 @@ export const App: React.FC = () => {
                     filePath={activeFile.path}
                     awareness={activeSession.awareness}
                     typingEffectsEnabled={typingEffectsEnabled}
+                    autoRecommendEnabled={editorSettings.autoRecommend}
+                    groqConfig={{
+                      apiKey: editorSettings.groqApiKey,
+                      model: editorSettings.groqModel,
+                    }}
                     fontSize={editorSettings.fontSize}
                     tabSize={editorSettings.tabSize}
                     wordWrap={editorSettings.wordWrap}
                     onActivity={handleActivity}
                     onCursorChange={handleCursorChange}
+                    getWorkspaceSymbols={() => {
+                      const snapshot = workspaceStore.getSnapshot();
+                      const items: WorkspaceSymbolItem[] = [];
+                      for (const f of snapshot.files) {
+                        if (f.status === 'tombstoned') continue;
+                        const session = workspaceStore.getSession(f.fileId);
+                        if (!session) continue;
+                        const content = getFileText(session.doc).toString();
+                        items.push(...extractFileSymbols(f.path, content));
+                      }
+                      return items;
+                    }}
                   />
                 </div>
                 <EditorMinimap

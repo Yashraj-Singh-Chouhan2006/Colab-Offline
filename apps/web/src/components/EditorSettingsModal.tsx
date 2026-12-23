@@ -7,6 +7,9 @@ export interface EditorSettings {
   wordWrap: boolean;
   minimap: boolean;
   typingEffects: boolean;
+  autoRecommend: boolean;
+  groqApiKey: string;
+  groqModel: string;
 }
 
 export interface EditorSettingsModalProps {
@@ -105,6 +108,37 @@ export const EditorSettingsModal: React.FC<EditorSettingsModalProps> = ({
               checked={settings.typingEffects}
               onChange={(e) => onUpdateSettings({ typingEffects: e.target.checked })}
             />
+          </label>
+
+          <label className="settings-row">
+            <span>Auto Recommendations (IntelliSense)</span>
+            <input
+              type="checkbox"
+              checked={settings.autoRecommend}
+              onChange={(e) => onUpdateSettings({ autoRecommend: e.target.checked })}
+            />
+          </label>
+
+          <label className="settings-row">
+            <span>Groq API Key (AI Ghost Text)</span>
+            <input
+              type="password"
+              placeholder="gsk_..."
+              value={settings.groqApiKey}
+              onChange={(e) => onUpdateSettings({ groqApiKey: e.target.value })}
+            />
+          </label>
+
+          <label className="settings-row">
+            <span>Groq Model</span>
+            <select
+              value={settings.groqModel}
+              onChange={(e) => onUpdateSettings({ groqModel: e.target.value })}
+            >
+              <option value="openai/gpt-oss-20b">openai/gpt-oss-20b (Fast)</option>
+              <option value="openai/gpt-oss-120b">openai/gpt-oss-120b</option>
+              <option value="qwen/qwen3.8-27b">qwen/qwen3.8-27b</option>
+            </select>
           </label>
         </div>
       </div>

@@ -17,6 +17,8 @@ export interface NavigatorSidebarProps extends FileExplorerProps {
   onSelectSidebarTab: (tab: NavigatorTab) => void;
   typingEffectsEnabled: boolean;
   onToggleTypingEffects: () => void;
+  autoRecommendEnabled: boolean;
+  onToggleAutoRecommend: () => void;
   onOpenSettings: () => void;
   activeFile: FileRecord | null;
   activeFileContent: string;
@@ -54,6 +56,8 @@ export const NavigatorSidebar: React.FC<NavigatorSidebarProps> = ({
   onSelectSidebarTab,
   typingEffectsEnabled,
   onToggleTypingEffects,
+  autoRecommendEnabled,
+  onToggleAutoRecommend,
   onOpenSettings,
   activeFile,
   activeFileContent,
@@ -146,6 +150,15 @@ export const NavigatorSidebar: React.FC<NavigatorSidebarProps> = ({
             title={typingEffectsEnabled ? 'Typing Sparks: ON' : 'Typing Sparks: OFF'}
           >
             ✦
+          </button>
+          <button
+            type="button"
+            className={`activity-bar__btn ${autoRecommendEnabled ? 'is-accent' : ''}`}
+            onClick={onToggleAutoRecommend}
+            title={autoRecommendEnabled ? 'Auto Recommendations: ON' : 'Auto Recommendations: OFF'}
+            aria-label="Toggle Auto Recommendations"
+          >
+            💡
           </button>
           <button
             type="button"

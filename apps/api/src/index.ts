@@ -1,6 +1,16 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { buildApiApp } from './app.js';
 import { InMemoryBackendStore } from './store/memory.js';
 import { PostgresBackendStore } from './store/postgres.js';
+
+// Load root .env when running via pnpm dev (apps/api cwd)
+for (const candidate of [path.resolve(process.cwd(), '../../.env'), path.resolve(process.cwd(), '.env')]) {
+  if (fs.existsSync(candidate) && typeof process.loadEnvFile === 'function') {
+    process.loadEnvFile(candidate);
+    break;
+  }
+}
 
 const port = Number(process.env.API_PORT ?? 4000);
 const jwtSecret = process.env.JWT_SECRET ?? 'dev-only-insecure-secret-change-in-prod';

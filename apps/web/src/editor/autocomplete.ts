@@ -184,12 +184,64 @@ function collectDocumentIdentifiers(state: EditorState, exclude: string): Comple
   return options;
 }
 
+export interface WorkspaceSymbolItem {
+  label: string;
+  type: 'function' | 'class' | 'interface' | 'type' | 'variable';
+  filePath: string;
+}
+
+export type WorkspaceSymbolProvider = () => WorkspaceSymbolItem[];
+
+/**
+ * Extracts declared/exported symbols from a project file for offline cross-file recommendations.
+ */
+export function extractFileSymbols(filePath: string, content: string): WorkspaceSymbolItem[] {
+  const results: WorkspaceSymbolItem[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, type: WorkspaceSymbolItem['type']) => {
+    if (!label || seen.has(label)) return;
+    seen.add(label);
+    results.push({ label, type, filePath });
+  };
+
+  const lang = detectLanguage(filePath);
+  if (lang.id === 'python') {
+    for (const m of content.matchAll(/^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm)) {
+      add(m[1], 'function');
+    }
+    for (const m of content.matchAll(/^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)\b/gm)) {
+      add(m[1], 'class');
+    }
+    return results;
+  }
+
+  for (const m of content.matchAll(/\b(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+    add(m[1], 'function');
+  }
+  for (const m of content.matchAll(/\b(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
+    add(m[1], 'class');
+  }
+  for (const m of content.matchAll(/\b(?:export\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
+    add(m[1], 'interface');
+  }
+  for (const m of content.matchAll(/\b(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g)) {
+    add(m[1], 'type');
+  }
+  for (const m of content.matchAll(/\bexport\s+(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
+    add(m[1], 'variable');
+  }
+  return results;
+}
+
 /**
  * Provides VS Code-style IntelliSense suggestions (snippets, language keywords,
- * types, .env keys, and document identifiers) via CodeMirror's built-in
- * `autocompletion()` extension included in `basicSetup`.
+ * types, .env keys, cross-file workspace symbols, and document identifiers) via
+ * CodeMirror's built-in `autocompletion()` extension included in `basicSetup`.
  */
-export function createSmartAutocomplete(filePath: string): Extension {
+export function createSmartAutocomplete(
+  filePath: string,
+  getWorkspaceSymbols?: WorkspaceSymbolProvider,
+): Extension {
   const normalized = filePath.toLowerCase();
   const isEnvFile = normalized.endsWith('.env') || normalized.includes('.env.');
   const lang = detectLanguage(filePath);
@@ -198,11 +250,12 @@ export function createSmartAutocomplete(filePath: string): Extension {
     {
       autocomplete: (context: CompletionContextLike) => {
         const word = context.matchBefore(/[A-Za-z_$][A-Za-z0-9_$.]*/);
-        if (!word && !context.explicit) return null;
+        const afterTrigger = !word ? context.matchBefore(/[.(]$/) : null;
+        if (!word && !afterTrigger && !context.explicit) return null;
 
         const from = word ? word.from : context.pos;
         const typed = word ? word.text : '';
-        if (!context.explicit && typed.length < 1) return null;
+        if (!context.explicit && !afterTrigger && typed.length < 1) return null;
 
         const options: CompletionOption[] = [];
         const seenLabels = new Set<string>();
@@ -228,6 +281,17 @@ export function createSmartAutocomplete(filePath: string): Extension {
         }
         for (const t of lang.types) {
           pushUnique({ label: t, type: 'type', detail: `${lang.label} type`, boost: 1 });
+        }
+        if (getWorkspaceSymbols) {
+          for (const sym of getWorkspaceSymbols()) {
+            if (sym.filePath === filePath) continue;
+            pushUnique({
+              label: sym.label,
+              type: sym.type,
+              detail: `from ${sym.filePath}`,
+              boost: 1.5,
+            });
+          }
         }
         for (const idOpt of collectDocumentIdentifiers(context.state, typed)) {
           pushUnique(idOpt);

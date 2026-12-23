@@ -50,6 +50,8 @@ export interface ApiAppOptions {
   corsOrigin?: string | string[];
   rateLimitMax?: number;
   logger?: boolean;
+  groqApiKey?: string;
+  groqModel?: string;
 }
 
 interface AuthedRequest extends FastifyRequest {
@@ -604,6 +606,81 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     });
     if (!resolved) return reply.code(404).send({ error: 'Conflict not found' });
     return resolved;
+  });
+
+  // --- AI Inline Completion (Groq API, optional online enhancement) ---
+  app.post('/api/v1/ai/complete', async (request, reply) => {
+    const body = request.body as {
+      filePath?: string;
+      languageId?: string;
+      prefix?: string;
+      suffix?: string;
+      groqApiKey?: string;
+      groqModel?: string;
+    };
+    const apiKey = body?.groqApiKey?.trim() || options.groqApiKey || process.env.GROQ_API_KEY;
+    if (!apiKey) {
+      return reply.code(503).send({ error: 'GROQ_API_KEY is not configured' });
+    }
+    const prefix = typeof body?.prefix === 'string' ? body.prefix.slice(-2000) : '';
+    const suffix = typeof body?.suffix === 'string' ? body.suffix.slice(0, 500) : '';
+    if (!prefix.trim()) {
+      return { suggestion: '' };
+    }
+
+    const model =
+      body?.groqModel?.trim() || options.groqModel || process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+    const filePath = typeof body?.filePath === 'string' ? body.filePath : 'untitled';
+    const languageId = typeof body?.languageId === 'string' ? body.languageId : 'plaintext';
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const callGroq = async (targetModel: string) =>
+        fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: targetModel,
+            temperature: 0.1,
+            max_tokens: 256,
+            reasoning_effort: 'low',
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are an inline code completion engine. Output ONLY the exact code continuation that belongs immediately at the cursor between PREFIX and SUFFIX. Do not repeat PREFIX, do not add markdown fences, and do not explain.',
+              },
+              {
+                role: 'user',
+                content: `File: ${filePath} (${languageId})\n<PREFIX>\n${prefix}\n</PREFIX>\n<SUFFIX>\n${suffix}\n</SUFFIX>`,
+              },
+            ],
+          }),
+        });
+
+      let res = await callGroq(model);
+      if (res.status === 404 && model !== 'openai/gpt-oss-20b') {
+        res = await callGroq('openai/gpt-oss-20b');
+      }
+      if (!res.ok) {
+        return reply.code(502).send({ error: `Groq API error (${res.status})` });
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      let suggestion = data.choices?.[0]?.message?.content ?? '';
+      suggestion = suggestion.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, '');
+      return { suggestion };
+    } catch {
+      return { suggestion: '' };
+    } finally {
+      clearTimeout(timeout);
+    }
   });
 
   // --- Local Development Terminal Runner (disabled in production) ---
