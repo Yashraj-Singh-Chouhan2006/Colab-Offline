@@ -126,7 +126,13 @@ if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
 }
 
 const store = databaseUrl ? new PostgresSyncStore(databaseUrl) : new MemorySyncStore();
-const { server } = createSyncServer({ port, jwtSecret, store, allowedOrigins });
+const { server } = createSyncServer({
+  port,
+  jwtSecret,
+  store,
+  allowedOrigins,
+  allowUnauthenticatedDev: process.env.NODE_ENV !== 'production',
+});
 
 server.listen().then(() => {
   console.log(`[sync-server] Hocuspocus listening on ws://0.0.0.0:${port}`);

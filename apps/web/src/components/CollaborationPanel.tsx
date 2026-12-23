@@ -93,6 +93,28 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
 
   if (!open) return null;
 
+  const isShortRelayCode = /^[A-Z0-9]{6}$/.test(inviteCode.trim());
+  const inviteLink = isShortRelayCode
+    ? `${window.location.origin}/?join=${inviteCode.trim()}`
+    : '';
+
+  useEffect(() => {
+    if (!mesh) return;
+    const params = new URLSearchParams(window.location.search);
+    const joinParam = params.get('join')?.trim().toUpperCase();
+    if (joinParam && /^[A-Z0-9]{6}$/.test(joinParam)) {
+      setRole('guest');
+      setJoinInvite(joinParam);
+      window.history.replaceState({}, '', window.location.pathname);
+      setBusy(true);
+      mesh
+        .acceptInvite(joinParam)
+        .then((code) => setJoinAnswer(code))
+        .catch((err) => showError(err))
+        .finally(() => setBusy(false));
+    }
+  }, [mesh]);
+
   const showError = (err: unknown): void => {
     setError(err instanceof Error ? err.message : String(err));
   };
@@ -335,10 +357,49 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
                 >
                   {busy ? 'Preparing…' : inviteCode ? 'New invite code' : 'Create invite code'}
                 </button>
-                {inviteCode && (
+                {inviteCode && isShortRelayCode && (
+                  <>
+                    <label className="field-label" htmlFor="host-invite-link">
+                      Share this short invite link (auto-connects)
+                    </label>
+                    <div className="code-box">
+                      <input
+                        id="host-invite-link"
+                        className="text-input"
+                        readOnly
+                        value={inviteLink}
+                        onFocus={(event) => event.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => void handleCopy('link', inviteLink)}
+                      >
+                        {copied === 'link' ? 'Copied ✓' : 'Copy link'}
+                      </button>
+                    </div>
+                    <div className="code-box">
+                      <input
+                        aria-label="6-character invite code"
+                        className="text-input"
+                        readOnly
+                        value={`Code: ${inviteCode}`}
+                        onFocus={(event) => event.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => void handleCopy('invite', inviteCode)}
+                      >
+                        {copied === 'invite' ? 'Copied ✓' : 'Copy code'}
+                      </button>
+                    </div>
+                  </>
+                )}
+                {inviteCode && !isShortRelayCode && (
                   <>
                     <label className="field-label" htmlFor="host-invite">
-                      1. Send this invite code to the guest
+                      1. Send this offline invite code to the guest
                     </label>
                     <div className="code-box">
                       <textarea
@@ -382,15 +443,14 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
             ) : (
               <div className="pairing-flow">
                 <label className="field-label" htmlFor="guest-invite">
-                  1. Paste the host's invite code
+                  Paste invite link or 6-character code
                 </label>
-                <textarea
+                <input
                   id="guest-invite"
-                  className="code-input"
+                  className="text-input"
                   value={joinInvite}
                   onChange={(event) => setJoinInvite(event.target.value)}
-                  placeholder="OFFLINEMESH1:…"
-                  rows={3}
+                  placeholder="http://…/?join=K7P9MX or K7P9MX"
                 />
                 <button
                   type="button"
@@ -398,7 +458,7 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
                   disabled={!mesh || !joinInvite.trim() || busy}
                   onClick={() => void handleAcceptInvite()}
                 >
-                  {busy ? 'Preparing…' : 'Generate answer code'}
+                  {busy ? 'Connecting…' : 'Connect to host'}
                 </button>
                 {joinAnswer && (
                   <>
@@ -440,7 +500,7 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
             <span className={`status-dot status-dot--${cloudStatus.state}`} />
           </div>
           <p className="collab-hint">
-            Syncs the active file with the OfflineMesh sync server. Get a room token from the API
+            Syncs the active file with the Colab Offline sync server. Get a room token from the API
             session endpoint or paste an existing token.
           </p>
           <label className="field-label" htmlFor="cloud-url">WebSocket URL</label>

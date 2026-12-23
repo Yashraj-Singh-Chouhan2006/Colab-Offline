@@ -6,8 +6,8 @@ import { EditorState } from '@codemirror/state';
 import { EditorView, basicSetup } from 'codemirror';
 import { getLanguageExtension } from '../languages';
 import { toCodeMirrorAwareness } from '../collaboration/awareness-adapter';
-import { createSmartAutocomplete } from '../editor/autocomplete';
-import { createInlineSuggestExtension } from '../editor/inlineSuggest';
+import { createSmartAutocomplete, WorkspaceSymbolProvider } from '../editor/autocomplete';
+import { createAiGhostTextExtension, GroqClientConfig } from '../editor/aiGhostText';
 import { createTypingEffectsExtension } from '../editor/typingEffects';
 
 export interface CursorPosition {
@@ -36,11 +36,14 @@ export interface CodeEditorProps {
   filePath: string;
   awareness: CollaborativeAwareness;
   typingEffectsEnabled?: boolean;
+  autoRecommendEnabled?: boolean;
+  groqConfig?: GroqClientConfig;
   fontSize?: number;
   tabSize?: 2 | 4;
   wordWrap?: boolean;
   onActivity?: () => void;
   onCursorChange?: (position: CursorPosition) => void;
+  getWorkspaceSymbols?: WorkspaceSymbolProvider;
 }
 
 const offlineMeshEditorTheme = EditorView.theme({
@@ -99,17 +102,22 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
   filePath,
   awareness,
   typingEffectsEnabled = true,
+  autoRecommendEnabled = true,
+  groqConfig,
   fontSize = 13.5,
   tabSize = 2,
   wordWrap = false,
   onActivity,
   onCursorChange,
+  getWorkspaceSymbols,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
   const onActivityRef = useRef(onActivity);
   const onCursorChangeRef = useRef(onCursorChange);
+  const getWorkspaceSymbolsRef = useRef(getWorkspaceSymbols);
+  const groqConfigRef = useRef(groqConfig);
 
   useImperativeHandle(ref, () => ({
     jumpToLine: (lineNumber: number, column = 1) => {
@@ -265,6 +273,14 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
   }, [onCursorChange]);
 
   useEffect(() => {
+    getWorkspaceSymbolsRef.current = getWorkspaceSymbols;
+  }, [getWorkspaceSymbols]);
+
+  useEffect(() => {
+    groqConfigRef.current = groqConfig;
+  }, [groqConfig]);
+
+  useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
@@ -281,8 +297,12 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
         ...(wordWrap ? [EditorView.lineWrapping] : []),
         basicSetup,
         getLanguageExtension(filePath),
-        createSmartAutocomplete(filePath),
-        createInlineSuggestExtension(filePath, true),
+        ...(autoRecommendEnabled
+          ? [
+              createSmartAutocomplete(filePath, () => getWorkspaceSymbolsRef.current?.() ?? []),
+              createAiGhostTextExtension(filePath, () => groqConfigRef.current ?? {}),
+            ]
+          : []),
         createTypingEffectsExtension(typingEffectsEnabled),
         yCollab(yText, codeMirrorAwareness),
         EditorView.updateListener.of((update) => {
@@ -325,7 +345,7 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
       undoManager.destroy();
       view.destroy();
     };
-  }, [docName, doc, filePath, awareness, typingEffectsEnabled, fontSize, tabSize, wordWrap]);
+  }, [docName, doc, filePath, awareness, typingEffectsEnabled, autoRecommendEnabled, fontSize, tabSize, wordWrap]);
 
   return <div ref={containerRef} className="editor-host" data-doc-name={docName} />;
 });

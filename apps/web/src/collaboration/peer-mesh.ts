@@ -87,7 +87,43 @@ interface SignalingPayload {
 }
 
 const SIGNAL_PREFIX = 'OFFLINEMESH1:';
+const COMPACT_PREFIX = 'CO1:';
+const SHORT_CODE_RE = /^[A-Z0-9]{6}$/;
 const BROADCAST_CHANNEL = 'offlinemesh:workspace';
+
+function extractShortCode(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (SHORT_CODE_RE.test(trimmed.toUpperCase())) {
+    return trimmed.toUpperCase();
+  }
+  try {
+    const url = new URL(trimmed);
+    const join = url.searchParams.get('join')?.trim().toUpperCase();
+    if (join && SHORT_CODE_RE.test(join)) return join;
+  } catch {
+    // Not a URL.
+  }
+  const match = /[?&]join=([A-Za-z0-9]{6})\b/i.exec(trimmed);
+  return match ? match[1].toUpperCase() : null;
+}
+
+async function compressSdp(sdp: string): Promise<string> {
+  if (typeof CompressionStream === 'undefined') {
+    return encodeSignal({ v: 1, projectId: 'demo-project', kind: 'offer', sdp });
+  }
+  const stream = new Blob([sdp]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+  return COMPACT_PREFIX + bytesToBase64(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function decompressSdp(code: string): Promise<string> {
+  const raw = code.slice(COMPACT_PREFIX.length).replace(/-/g, '+').replace(/_/g, '/');
+  const pad = raw.length % 4 === 0 ? '' : '='.repeat(4 - (raw.length % 4));
+  const bytes = base64ToBytes(raw + pad);
+  const stream = new Blob([new Uint8Array(bytes)]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  return new Response(stream).text();
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -188,6 +224,7 @@ export class PeerMesh {
   private broadcastChannel: BroadcastChannel | null = null;
   private pendingHostPc: RTCPeerConnection | null = null;
   private pendingHostChannel: RTCDataChannel | null = null;
+  private answerPollTimer: ReturnType<typeof setInterval> | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private mode: PeerNetworkMode;
   private role: PeerRole = null;
@@ -286,31 +323,107 @@ export class PeerMesh {
       throw new Error('Could not create a WebRTC offer.');
     }
 
-    return encodeSignal({
-      v: 1,
-      projectId: 'demo-project',
-      kind: 'offer',
-      sdp: pc.localDescription.sdp,
-    });
+    // Try server signaling relay for a 6-character code & auto-connect.
+    try {
+      const res = await fetch('/api/v1/collab/invites', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offerSdp: pc.localDescription.sdp }),
+      });
+      if (res.ok) {
+        const { code } = (await res.json()) as { code: string };
+        this.startAnswerPolling(code, pc);
+        return code;
+      }
+    } catch {
+      // Offline fallback: return compact compressed offline code.
+    }
+
+    return compressSdp(pc.localDescription.sdp);
+  }
+
+  private startAnswerPolling(code: string, pc: RTCPeerConnection): void {
+    if (this.answerPollTimer) {
+      clearInterval(this.answerPollTimer);
+      this.answerPollTimer = null;
+    }
+    const startedAt = Date.now();
+    this.answerPollTimer = setInterval(async () => {
+      if (Date.now() - startedAt > 15 * 60_000 || this.pendingHostPc !== pc) {
+        if (this.answerPollTimer) {
+          clearInterval(this.answerPollTimer);
+          this.answerPollTimer = null;
+        }
+        return;
+      }
+      try {
+        const res = await fetch(`/api/v1/collab/invites/${code}/answer`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { ready: boolean; answerSdp: string | null };
+        if (data.ready && data.answerSdp) {
+          if (this.answerPollTimer) {
+            clearInterval(this.answerPollTimer);
+            this.answerPollTimer = null;
+          }
+          if (pc.signalingState === 'have-local-offer') {
+            await pc.setRemoteDescription({ type: 'answer', sdp: data.answerSdp });
+            this.pendingHostPc = null;
+            this.pendingHostChannel = null;
+            this.setState('connecting', 'Guest joined — connecting over WebRTC');
+          }
+        }
+      } catch {
+        // Ignore transient poll errors.
+      }
+    }, 800);
   }
 
   /**
-   * Joins a host by creating an answer code from their invite.
+   * Joins a host using either a 6-character code / ?join=CODE link (auto-connects)
+   * or an offline CO1:/OFFLINEMESH1: code.
    */
   async acceptInvite(invite: string): Promise<string> {
     this.role = 'guest';
-    this.setState('connecting', 'Preparing a secure answer');
+    this.setState('connecting', 'Connecting to host…');
 
-    const payload = decodeSignal(invite, 'offer');
+    const shortCode = extractShortCode(invite);
+    let offerSdp: string;
+
+    if (shortCode) {
+      const res = await fetch(`/api/v1/collab/invites/${shortCode}`);
+      if (!res.ok) {
+        throw new Error(`Invite code "${shortCode}" was not found or expired.`);
+      }
+      const data = (await res.json()) as { offerSdp: string };
+      offerSdp = data.offerSdp;
+    } else if (invite.trim().startsWith(COMPACT_PREFIX)) {
+      offerSdp = await decompressSdp(invite.trim());
+    } else {
+      offerSdp = decodeSignal(invite, 'offer').sdp;
+    }
+
     const pc = this.createPeerConnection('guest');
 
-    await pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
+    await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     await waitForIceGathering(pc);
 
     if (!pc.localDescription) {
       throw new Error('Could not create a WebRTC answer.');
+    }
+
+    if (shortCode) {
+      const postRes = await fetch(`/api/v1/collab/invites/${shortCode}/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ answerSdp: pc.localDescription.sdp }),
+      });
+      if (!postRes.ok) {
+        throw new Error('Failed to send WebRTC answer to host.');
+      }
+      this.setState('connecting', 'Negotiating peer connection…');
+      return '';
     }
 
     return encodeSignal({
@@ -767,6 +880,10 @@ export class PeerMesh {
   }
 
   private closePendingHost(): void {
+    if (this.answerPollTimer) {
+      clearInterval(this.answerPollTimer);
+      this.answerPollTimer = null;
+    }
     if (this.pendingHostChannel) {
       this.closeDataChannel(this.pendingHostChannel);
       this.pendingHostChannel = null;

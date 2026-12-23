@@ -50,6 +50,8 @@ export interface ApiAppOptions {
   corsOrigin?: string | string[];
   rateLimitMax?: number;
   logger?: boolean;
+  groqApiKey?: string;
+  groqModel?: string;
 }
 
 interface AuthedRequest extends FastifyRequest {
@@ -604,6 +606,149 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     });
     if (!resolved) return reply.code(404).send({ error: 'Conflict not found' });
     return resolved;
+  });
+
+  // --- AI Inline Completion (Groq API, optional online enhancement) ---
+  app.post('/api/v1/ai/complete', async (request, reply) => {
+    const body = request.body as {
+      filePath?: string;
+      languageId?: string;
+      prefix?: string;
+      suffix?: string;
+      groqApiKey?: string;
+      groqModel?: string;
+    };
+    const apiKey = body?.groqApiKey?.trim() || options.groqApiKey || process.env.GROQ_API_KEY;
+    if (!apiKey) {
+      return reply.code(503).send({ error: 'GROQ_API_KEY is not configured' });
+    }
+    const prefix = typeof body?.prefix === 'string' ? body.prefix.slice(-2000) : '';
+    const suffix = typeof body?.suffix === 'string' ? body.suffix.slice(0, 500) : '';
+    if (!prefix.trim()) {
+      return { suggestion: '' };
+    }
+
+    const model =
+      body?.groqModel?.trim() || options.groqModel || process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+    const filePath = typeof body?.filePath === 'string' ? body.filePath : 'untitled';
+    const languageId = typeof body?.languageId === 'string' ? body.languageId : 'plaintext';
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const callGroq = async (targetModel: string) =>
+        fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: targetModel,
+            temperature: 0.1,
+            max_tokens: 256,
+            reasoning_effort: 'low',
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are an inline code completion engine. Output ONLY the exact code continuation that belongs immediately at the cursor between PREFIX and SUFFIX. Do not repeat PREFIX, do not add markdown fences, and do not explain.',
+              },
+              {
+                role: 'user',
+                content: `File: ${filePath} (${languageId})\n<PREFIX>\n${prefix}\n</PREFIX>\n<SUFFIX>\n${suffix}\n</SUFFIX>`,
+              },
+            ],
+          }),
+        });
+
+      let res = await callGroq(model);
+      if (res.status === 404 && model !== 'openai/gpt-oss-20b') {
+        res = await callGroq('openai/gpt-oss-20b');
+      }
+      if (!res.ok) {
+        return reply.code(502).send({ error: `Groq API error (${res.status})` });
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      let suggestion = data.choices?.[0]?.message?.content ?? '';
+      suggestion = suggestion.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, '');
+      return { suggestion };
+    } catch {
+    return { suggestion: '' };
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  // --- WebRTC Short-Code Signaling Relay (15-min TTL, in-memory) ---
+  const collabInvites = new Map<
+    string,
+    { code: string; offerSdp: string; answerSdp: string | null; expiresAt: number }
+  >();
+
+  const pruneExpiredInvites = () => {
+    const now = Date.now();
+    for (const [k, v] of collabInvites.entries()) {
+      if (v.expiresAt <= now) collabInvites.delete(k);
+    }
+  };
+
+  app.post('/api/v1/collab/invites', async (request, reply) => {
+    pruneExpiredInvites();
+    const body = request.body as { offerSdp?: string };
+    if (!body?.offerSdp || typeof body.offerSdp !== 'string') {
+      return reply.code(400).send({ error: 'offerSdp is required' });
+    }
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    for (let i = 0; i < 6; i += 1) {
+      code += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    collabInvites.set(code, {
+      code,
+      offerSdp: body.offerSdp,
+      answerSdp: null,
+      expiresAt: Date.now() + 15 * 60_000,
+    });
+    return reply.code(201).send({ code, expiresInSeconds: 900 });
+  });
+
+  app.get('/api/v1/collab/invites/:code', async (request, reply) => {
+    pruneExpiredInvites();
+    const { code } = request.params as { code: string };
+    const invite = collabInvites.get(code.trim().toUpperCase());
+    if (!invite) {
+      return reply.code(404).send({ error: 'Invite code not found or expired' });
+    }
+    return { code: invite.code, offerSdp: invite.offerSdp };
+  });
+
+  app.post('/api/v1/collab/invites/:code/answer', async (request, reply) => {
+    pruneExpiredInvites();
+    const { code } = request.params as { code: string };
+    const invite = collabInvites.get(code.trim().toUpperCase());
+    if (!invite) {
+      return reply.code(404).send({ error: 'Invite code not found or expired' });
+    }
+    const body = request.body as { answerSdp?: string };
+    if (!body?.answerSdp || typeof body.answerSdp !== 'string') {
+      return reply.code(400).send({ error: 'answerSdp is required' });
+    }
+    invite.answerSdp = body.answerSdp;
+    return { ok: true };
+  });
+
+  app.get('/api/v1/collab/invites/:code/answer', async (request, reply) => {
+    pruneExpiredInvites();
+    const { code } = request.params as { code: string };
+    const invite = collabInvites.get(code.trim().toUpperCase());
+    if (!invite) {
+      return reply.code(404).send({ error: 'Invite code not found or expired' });
+    }
+    return { ready: invite.answerSdp !== null, answerSdp: invite.answerSdp };
   });
 
   // --- Local Development Terminal Runner (disabled in production) ---

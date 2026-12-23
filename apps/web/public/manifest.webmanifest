@@ -1,6 +1,6 @@
 {
-  "name": "OfflineMesh",
-  "short_name": "OfflineMesh",
+  "name": "Colab Offline",
+  "short_name": "Colab Offline",
   "description": "Local-first collaborative code editor for disconnected software teams",
   "start_url": "/",
   "display": "standalone",

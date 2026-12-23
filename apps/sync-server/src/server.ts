@@ -22,6 +22,7 @@ export interface SyncServerOptions {
   allowedOrigins?: string[];
   maxConnections?: number;
   maxMessageBytes?: number;
+  allowUnauthenticatedDev?: boolean;
   onDurablePersist?: (ack: DurablePersistAck) => void;
 }
 
@@ -42,6 +43,7 @@ export function createSyncServer(options: SyncServerOptions) {
     allowedOrigins = ['http://localhost:5173', 'http://127.0.0.1:5173'],
     maxConnections = 500,
     maxMessageBytes = 2_097_152, // 2 MB WebSocket payload limit
+    allowUnauthenticatedDev = false,
     onDurablePersist,
   } = options;
 
@@ -105,6 +107,10 @@ export function createSyncServer(options: SyncServerOptions) {
     },
     async onAuthenticate(data) {
       if (!data.token) {
+        if (allowUnauthenticatedDev) {
+          data.connection.readOnly = false;
+          return { userId: 'dev-guest', role: 'editor' as WorkspaceRole };
+        }
         metrics.authFailuresTotal += 1;
         throw new Error('Missing authentication token');
       }

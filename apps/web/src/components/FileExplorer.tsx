@@ -99,7 +99,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
       <div className="explorer__project">
         <span className="explorer__chevron">▾</span>
-        <span>offlinemesh-demo</span>
+        <span>colab-offline</span>
         <span className="explorer__count">{files.length}</span>
       </div>
 
