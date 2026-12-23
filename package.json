@@ -10,7 +10,8 @@
     "typecheck": "pnpm --filter \"@offlinemesh/*\" --loglevel error typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "lint": "pnpm --filter \"@offlinemesh/*\" --loglevel error lint"
+    "lint": "pnpm --filter \"@offlinemesh/*\" --loglevel error lint",
+    "desktop:build": "powershell -NoProfile -ExecutionPolicy Bypass -File apps/desktop/build.ps1"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

@@ -271,11 +271,17 @@ export const App: React.FC = () => {
       return;
     }
     const existingIds = new Set(files.map((f) => f.fileId));
-    setOpenTabIds((prev) => prev.filter((id) => existingIds.has(id)));
-    if (activeFileId && !existingIds.has(activeFileId)) {
-      setActiveFileId(files[0]!.fileId);
-    }
-  }, [files, activeFileId]);
+    setOpenTabIds((prev) => {
+      const kept = prev.filter((id) => existingIds.has(id));
+      // The manifest hydrates from IndexedDB asynchronously after mount, so
+      // open the first file automatically once the workspace becomes ready.
+      return kept.length > 0 ? kept : [files[0]!.fileId];
+    });
+    setActiveFileId((current) => {
+      if (current && existingIds.has(current)) return current;
+      return files[0]!.fileId;
+    });
+  }, [files]);
 
   const openFileTab = useCallback((fileId: FileId): void => {
     setOpenTabIds((prev) => (prev.includes(fileId) ? prev : [...prev, fileId]));
@@ -444,11 +450,18 @@ export const App: React.FC = () => {
     handleCreateFileWithContent(name);
   }, [handleCreateFileWithContent]);
 
-  const handleRenameFile = useCallback((fileId: FileId, newPath: string): void => {
-    const updated = workspaceStore.renameFile(fileId, newPath);
+  const handleRenameFile = useCallback((fileId: FileId, newPath: string): string | null => {
+    const trimmed = newPath.trim();
+    if (!trimmed) return 'File path is required.';
+    const duplicate = workspaceStore
+      .getSnapshot()
+      .files.find((file) => file.path === trimmed && file.fileId !== fileId);
+    if (duplicate) return `A file already exists at "${trimmed}".`;
+    const updated = workspaceStore.renameFile(fileId, trimmed);
     if (!updated) {
-      window.alert('That file path is invalid or already unavailable.');
+      return 'That file path is invalid or already unavailable.';
     }
+    return null;
   }, []);
 
   const handleDeleteFile = useCallback((fileId: FileId): void => {
