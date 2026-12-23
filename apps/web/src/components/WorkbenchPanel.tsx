@@ -3,6 +3,15 @@ import { FileRecord } from '@offlinemesh/contracts';
 
 export type WorkbenchTab = 'problems' | 'output' | 'debug' | 'terminal' | 'ports';
 
+export type TerminalStream = 'stdout' | 'stderr';
+
+export interface TerminalRunHooks {
+  onOutput?: (text: string, stream: TerminalStream) => void;
+  signal?: AbortSignal;
+}
+
+export type RunCommandHandler = (cmd: string, hooks?: TerminalRunHooks) => Promise<string> | string;
+
 export interface ProblemDiagnostic {
   id: string;
   severity: 'error' | 'warning' | 'info';
@@ -38,7 +47,92 @@ export interface WorkbenchPanelProps {
   outputLogs: OutputLogEntry[];
   terminalCwd?: string;
   onJumpToLine: (line: number, column?: number) => void;
-  onRunCommand: (cmd: string) => Promise<string> | string;
+  onRunCommand: RunCommandHandler;
+}
+
+interface TerminalLine {
+  text: string;
+  kind: 'info' | 'command' | 'stdout' | 'stderr';
+}
+
+interface TerminalSuggestion {
+  cmd: string;
+  detail: string;
+}
+
+const ANSI_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_PATTERN, '');
+}
+
+function buildTerminalSuggestions(activeFilePath: string | null): TerminalSuggestion[] {
+  const suggestions: TerminalSuggestion[] = [
+    { cmd: 'run', detail: activeFilePath ? `Compile & run ${activeFilePath}` : 'Compile & run active file' },
+    { cmd: 'toolchains', detail: 'Check installed compilers & runtimes' },
+    { cmd: 'cd ~', detail: 'Go to your user home folder (real filesystem)' },
+    { cmd: 'mkdir ', detail: 'Create a real folder in the current directory' },
+    { cmd: 'help', detail: 'Show OfflineMesh terminal commands' },
+    { cmd: 'ide:files', detail: 'List in-browser workspace files' },
+    { cmd: 'clear', detail: 'Clear terminal output' },
+    { cmd: 'sync', detail: 'Show CRDT & sync status' },
+    { cmd: 'ports', detail: 'Show active local ports' },
+    { cmd: 'touch .env', detail: 'Create a file in the IDE workspace' },
+    { cmd: 'ls', detail: 'List workspace files on disk' },
+    { cmd: 'pwd', detail: 'Print current directory' },
+    { cmd: 'cd ..', detail: 'Go up one directory' },
+    { cmd: 'git status -sb', detail: 'Short git status' },
+    { cmd: 'git log --oneline -5', detail: 'Recent commits' },
+    { cmd: 'pnpm test', detail: 'Run repository test suite' },
+    { cmd: 'node --version', detail: 'Node.js version' },
+    { cmd: 'python --version', detail: 'Python version' },
+    { cmd: 'javac -version', detail: 'Java compiler version' },
+    { cmd: 'gcc --version', detail: 'C compiler version' },
+    { cmd: 'g++ --version', detail: 'C++ compiler version' },
+    { cmd: 'kotlinc -version', detail: 'Kotlin compiler version' },
+    { cmd: 'ruby --version', detail: 'Ruby version' },
+    { cmd: 'dart --version', detail: 'Dart SDK version' },
+    { cmd: 'flutter --version', detail: 'Flutter SDK version' },
+    { cmd: 'npx tsx --version', detail: 'TypeScript runner version' },
+  ];
+
+  if (activeFilePath) {
+    const lower = activeFilePath.toLowerCase();
+    if (lower.endsWith('.py')) {
+      suggestions.unshift({ cmd: `python ${activeFilePath}`, detail: 'Run active Python file' });
+    } else if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+      suggestions.unshift({ cmd: `node ${activeFilePath}`, detail: 'Run active JavaScript file' });
+    } else if (lower.endsWith('.ts') || lower.endsWith('.tsx')) {
+      suggestions.unshift({ cmd: `npx tsx ${activeFilePath}`, detail: 'Run active TypeScript file' });
+    } else if (lower.endsWith('.c')) {
+      suggestions.unshift(
+        { cmd: `gcc -Wall -O2 -o out.exe ${activeFilePath}`, detail: 'Compile active C file' },
+        { cmd: '.\\out.exe', detail: 'Run compiled out.exe' },
+      );
+    } else if (/\.(cpp|cc|cxx)$/.test(lower)) {
+      suggestions.unshift(
+        { cmd: `g++ -std=c++17 -Wall -O2 -o out.exe ${activeFilePath}`, detail: 'Compile active C++ file' },
+        { cmd: '.\\out.exe', detail: 'Run compiled out.exe' },
+      );
+    } else if (lower.endsWith('.java')) {
+      const base = activeFilePath.split('/').pop()?.replace(/\.java$/i, '') ?? 'Main';
+      suggestions.unshift(
+        { cmd: `javac ${activeFilePath}`, detail: 'Compile active Java file' },
+        { cmd: `java ${base}`, detail: 'Run compiled Java class' },
+      );
+    } else if (lower.endsWith('.kt') || lower.endsWith('.kts')) {
+      suggestions.unshift(
+        { cmd: `kotlinc ${activeFilePath} -include-runtime -d out.jar`, detail: 'Compile active Kotlin file' },
+        { cmd: 'java -jar out.jar', detail: 'Run compiled Kotlin jar' },
+      );
+    } else if (lower.endsWith('.rb')) {
+      suggestions.unshift({ cmd: `ruby ${activeFilePath}`, detail: 'Run active Ruby file' });
+    } else if (lower.endsWith('.dart')) {
+      suggestions.unshift({ cmd: `dart run ${activeFilePath}`, detail: 'Run active Dart file' });
+    }
+  }
+
+  return suggestions;
 }
 
 export function analyzeProblems(filePath: string | null, content: string): ProblemDiagnostic[] {
@@ -142,13 +236,19 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
   onJumpToLine,
   onRunCommand,
 }) => {
-  const [terminalLines, setTerminalLines] = useState<string[]>([
-    'OfflineMesh Terminal (PowerShell) — run any command (ls, cd, git status, node -v, pnpm test) or type "help".',
+  const [terminalLines, setTerminalLines] = useState<TerminalLine[]>([
+    {
+      text: 'OfflineMesh Terminal (PowerShell) — run any command (ls, cd, git status, run, toolchains) or type "help". Use ↑/↓ for history, Tab for suggestions.',
+      kind: 'info',
+    },
   ]);
   const [termInput, setTermInput] = useState('');
   const [termBusy, setTermBusy] = useState(false);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
+  const [suggestionIdx, setSuggestionIdx] = useState(0);
+  const [suggestionActive, setSuggestionActive] = useState(false);
+  const [suggestionDismissed, setSuggestionDismissed] = useState(false);
 
   const [debugLines, setDebugLines] = useState<string[]>([
     'Debug Console ready. Enter a JavaScript expression (e.g. files.length or 2 + 2).',
@@ -162,10 +262,36 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
   ]);
 
   const terminalEndRef = useRef<HTMLDivElement | null>(null);
+  const terminalInputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const pendingStreamRef = useRef<Record<TerminalStream, string>>({ stdout: '', stderr: '' });
+
   const problems = useMemo(
     () => analyzeProblems(activeFilePath, activeFileContent),
     [activeFilePath, activeFileContent],
   );
+
+  const allSuggestions = useMemo(
+    () => buildTerminalSuggestions(activeFilePath),
+    [activeFilePath],
+  );
+
+  const filteredSuggestions = useMemo(() => {
+    const query = termInput.trim().toLowerCase();
+    if (!query) return [];
+    const starts = allSuggestions.filter((s) => s.cmd.toLowerCase().startsWith(query));
+    const contains = allSuggestions.filter(
+      (s) => !s.cmd.toLowerCase().startsWith(query) && s.cmd.toLowerCase().includes(query),
+    );
+    return [...starts, ...contains].slice(0, 8);
+  }, [allSuggestions, termInput]);
+
+  const suggestionsVisible =
+    !termBusy &&
+    !suggestionDismissed &&
+    termInput.trim().length > 0 &&
+    filteredSuggestions.length > 0 &&
+    activeTab === 'terminal';
 
   const checkPorts = async (): Promise<void> => {
     setPorts((prev) => prev.map((p) => (p.port === 5173 ? p : { ...p, status: 'checking' })));
@@ -203,13 +329,61 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
     terminalEndRef.current?.scrollIntoView({ block: 'end' });
   }, [terminalLines, open, activeTab]);
 
+  useEffect(() => {
+    setSuggestionIdx(0);
+  }, [termInput]);
+
   if (!open) return null;
+
+  const appendTerminalLine = (text: string, kind: TerminalLine['kind']): void => {
+    setTerminalLines((prev) => [...prev, { text, kind }]);
+  };
+
+  const flushPendingStream = (): void => {
+    const pending = pendingStreamRef.current;
+    const leftover: TerminalLine[] = [];
+    if (pending.stdout) leftover.push({ text: stripAnsi(pending.stdout), kind: 'stdout' });
+    if (pending.stderr) leftover.push({ text: stripAnsi(pending.stderr), kind: 'stderr' });
+    pendingStreamRef.current = { stdout: '', stderr: '' };
+    if (leftover.length > 0) {
+      setTerminalLines((prev) => [...prev, ...leftover]);
+    }
+  };
+
+  const handleStreamChunk = (text: string, stream: TerminalStream): void => {
+    const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const combined = pendingStreamRef.current[stream] + normalized;
+    const parts = combined.split('\n');
+    const rest = parts.pop() ?? '';
+    pendingStreamRef.current[stream] = rest;
+    if (parts.length === 0) return;
+    setTerminalLines((prev) => [
+      ...prev,
+      ...parts.map((part) => ({ text: stripAnsi(part), kind: stream })),
+    ]);
+  };
+
+  const acceptSuggestion = (suggestion: TerminalSuggestion): void => {
+    setTermInput(suggestion.cmd);
+    setSuggestionActive(false);
+    setSuggestionDismissed(false);
+    terminalInputRef.current?.focus();
+  };
 
   const submitTerminal = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
     const cmd = termInput.trim();
     if (!cmd || termBusy) return;
+
+    // When the suggestion menu is active (arrow keys), Enter accepts instead of running.
+    if (suggestionsVisible && suggestionActive && filteredSuggestions[suggestionIdx]) {
+      acceptSuggestion(filteredSuggestions[suggestionIdx]!);
+      return;
+    }
+
     setTermInput('');
+    setSuggestionActive(false);
+    setSuggestionDismissed(false);
     setHistory((prev) => [cmd, ...prev.slice(0, 49)]);
     setHistoryIdx(-1);
 
@@ -218,16 +392,41 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
       return;
     }
 
-    setTerminalLines((prev) => [...prev, `${terminalCwd} $ ${cmd}`]);
+    appendTerminalLine(`${terminalCwd} $ ${cmd}`, 'command');
     setTermBusy(true);
+    pendingStreamRef.current = { stdout: '', stderr: '' };
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const output = await onRunCommand(cmd);
+      const output = await onRunCommand(cmd, {
+        onOutput: handleStreamChunk,
+        signal: controller.signal,
+      });
+      flushPendingStream();
       if (output) {
-        setTerminalLines((prev) => [...prev, ...output.split('\n')]);
+        for (const line of stripAnsi(output).split('\n')) {
+          appendTerminalLine(line, 'stdout');
+        }
+      }
+    } catch (err) {
+      flushPendingStream();
+      if (controller.signal.aborted) {
+        appendTerminalLine('^C (command stopped)', 'info');
+      } else {
+        appendTerminalLine(
+          `Error: ${err instanceof Error ? err.message : String(err)}`,
+          'stderr',
+        );
       }
     } finally {
+      abortRef.current = null;
       setTermBusy(false);
+      terminalInputRef.current?.focus();
     }
+  };
+
+  const stopTerminalCommand = (): void => {
+    abortRef.current?.abort();
   };
 
   const submitDebug = (e: React.FormEvent): void => {
@@ -353,40 +552,101 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
           <div className="workbench-terminal">
             <div className="workbench-terminal__log">
               {terminalLines.map((line, i) => (
-                <div key={i} className="workbench-terminal__line">
-                  {line}
+                <div key={i} className={`workbench-terminal__line is-${line.kind}`}>
+                  {line.text || '\u00a0'}
                 </div>
               ))}
               <div ref={terminalEndRef} />
             </div>
-            <form className="workbench-terminal__prompt" onSubmit={submitTerminal}>
-              <span>{termBusy ? 'running…' : `${terminalCwd} $`}</span>
-              <input
-                type="text"
-                value={termInput}
-                disabled={termBusy}
-                onChange={(e) => setTermInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowUp' && history.length > 0) {
-                    e.preventDefault();
-                    const nextIdx = Math.min(history.length - 1, historyIdx + 1);
-                    setHistoryIdx(nextIdx);
-                    setTermInput(history[nextIdx] ?? '');
-                  } else if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    if (historyIdx <= 0) {
-                      setHistoryIdx(-1);
-                      setTermInput('');
-                    } else {
-                      const nextIdx = historyIdx - 1;
+            <div className="workbench-terminal__prompt-wrap">
+              {suggestionsVisible && (
+                <div className="terminal-suggestions" role="listbox" aria-label="Command suggestions">
+                  {filteredSuggestions.map((suggestion, idx) => (
+                    <button
+                      key={suggestion.cmd}
+                      type="button"
+                      role="option"
+                      aria-selected={suggestionActive && idx === suggestionIdx}
+                      className={`terminal-suggestion ${suggestionActive && idx === suggestionIdx ? 'is-active' : ''}`}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        acceptSuggestion(suggestion);
+                      }}
+                    >
+                      <span className="terminal-suggestion__cmd">{suggestion.cmd}</span>
+                      <span className="terminal-suggestion__detail">{suggestion.detail}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <form className="workbench-terminal__prompt" onSubmit={submitTerminal}>
+                <span>{termBusy ? 'running…' : `${terminalCwd} $`}</span>
+                <input
+                  ref={terminalInputRef}
+                  type="text"
+                  value={termInput}
+                  disabled={termBusy}
+                  onChange={(e) => {
+                    setTermInput(e.target.value);
+                    setSuggestionActive(false);
+                    setSuggestionDismissed(false);
+                  }}
+                  onKeyDown={(e) => {
+                    if (suggestionsVisible) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setSuggestionActive(true);
+                        setSuggestionIdx((prev) => (prev + 1) % filteredSuggestions.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setSuggestionActive(true);
+                        setSuggestionIdx((prev) => (prev - 1 + filteredSuggestions.length) % filteredSuggestions.length);
+                        return;
+                      }
+                      if (e.key === 'Tab') {
+                        e.preventDefault();
+                        acceptSuggestion(filteredSuggestions[suggestionIdx] ?? filteredSuggestions[0]!);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setSuggestionDismissed(true);
+                        setSuggestionActive(false);
+                        return;
+                      }
+                    }
+                    if (e.key === 'ArrowUp' && history.length > 0) {
+                      e.preventDefault();
+                      const nextIdx = Math.min(history.length - 1, historyIdx + 1);
                       setHistoryIdx(nextIdx);
                       setTermInput(history[nextIdx] ?? '');
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      if (historyIdx <= 0) {
+                        setHistoryIdx(-1);
+                        setTermInput('');
+                      } else {
+                        const nextIdx = historyIdx - 1;
+                        setHistoryIdx(nextIdx);
+                        setTermInput(history[nextIdx] ?? '');
+                      }
                     }
-                  }
-                }}
-                placeholder="Type a command (help, ls, touch .env, run, ports, clear)…"
-              />
-            </form>
+                  }}
+                  placeholder="Type a command (help, run, toolchains, gcc, python, git…) — Tab autocompletes"
+                />
+                {termBusy && (
+                  <button
+                    type="button"
+                    className="workbench-terminal__stop"
+                    onClick={stopTerminalCommand}
+                  >
+                    Stop
+                  </button>
+                )}
+              </form>
+            </div>
           </div>
         )}
 

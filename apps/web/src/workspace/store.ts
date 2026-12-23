@@ -311,6 +311,7 @@ export class WorkspaceStore {
   private readonly listeners = new Set<() => void>();
   private readonly manifestPersistence: IndexedDBAdapterHandle;
   private readonly filesObserver: () => void;
+  private readonly ready: Promise<void>;
   private snapshot: WorkspaceSnapshot;
   private disposed = false;
 
@@ -335,7 +336,7 @@ export class WorkspaceStore {
 
     // Seed the demo project only after IndexedDB hydration, and only once.
     // Seeding before hydration would resurrect files the user deleted locally.
-    void this.manifestPersistence.whenSynced
+    this.ready = this.manifestPersistence.whenSynced
       .catch(() => false)
       .then(() => {
         if (this.disposed) return;
@@ -355,6 +356,24 @@ export class WorkspaceStore {
         }
         this.emit();
       });
+  }
+
+  /** Resolves once IndexedDB manifest hydration + first-time demo seeding finished. */
+  whenReady(): Promise<void> {
+    return this.ready;
+  }
+
+  /** Resolves once a file's Y.Doc has hydrated from IndexedDB (and starter content settled). */
+  async whenSessionSynced(fileId: FileId): Promise<WorkspaceFileSession | undefined> {
+    const session = this.getSession(fileId);
+    if (!session) return undefined;
+    try {
+      await session.persistence.whenSynced;
+    } catch {
+      // Editing works in memory even if persistence failed to hydrate.
+    }
+    await Promise.resolve();
+    return session;
   }
 
   getSnapshot = (): WorkspaceSnapshot => this.snapshot;
@@ -423,6 +442,18 @@ export class WorkspaceStore {
     this.ensureSession(record, '');
     this.emit();
     return record;
+  }
+
+  /** Replaces a file's text without marking the local user as typing. */
+  setFileContent(fileId: FileId, content: string): void {
+    const session = this.getSession(fileId);
+    if (!session) return;
+    if (session.text.toString() === content) return;
+    session.doc.transact(() => {
+      session.text.delete(0, session.text.length);
+      session.text.insert(0, content);
+    }, SEED_ORIGIN);
+    this.emit();
   }
 
   renameFile(fileId: FileId, newPath: string): FileRecord | undefined {

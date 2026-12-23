@@ -7,6 +7,7 @@ import { EditorView, basicSetup } from 'codemirror';
 import { getLanguageExtension } from '../languages';
 import { toCodeMirrorAwareness } from '../collaboration/awareness-adapter';
 import { createSmartAutocomplete } from '../editor/autocomplete';
+import { createInlineSuggestExtension } from '../editor/inlineSuggest';
 import { createTypingEffectsExtension } from '../editor/typingEffects';
 
 export interface CursorPosition {
@@ -281,6 +282,7 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
         basicSetup,
         getLanguageExtension(filePath),
         createSmartAutocomplete(filePath),
+        createInlineSuggestExtension(filePath, true),
         createTypingEffectsExtension(typingEffectsEnabled),
         yCollab(yText, codeMirrorAwareness),
         EditorView.updateListener.of((update) => {

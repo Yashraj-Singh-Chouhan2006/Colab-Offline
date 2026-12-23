@@ -66,6 +66,23 @@ docker compose -f infrastructure/docker/compose.yaml up -d postgres
 pnpm dev
 ```
 
+### Windows desktop app (`.exe` via Inno Setup 6)
+
+```powershell
+pnpm desktop:build
+```
+
+This builds the web IDE, the lightweight WebView2 desktop shell, a portable ZIP
+and the installer in `apps/desktop/release/`. The desktop app includes
+VS Code-style IntelliSense (functions, methods, snippets, dot members and local
+symbols for all 10 languages), a real streaming terminal that can `cd` anywhere
+on the machine, and compile & run for C, C++, Python, JavaScript, TypeScript,
+Java, Kotlin, Ruby and Dart. Explorer New File / New Folder / `.env` / rename /
+delete and editor autosave are mirrored to real files under
+`%USERPROFILE%\OfflineMesh`, so the terminal, compilers and external tools all
+see the same workspace. See [`apps/desktop/README.md`](./apps/desktop/README.md)
+for details and toolchain install commands.
+
 ## Release Gates
 
 See [`docs/EXECUTION.md`](./docs/EXECUTION.md) for the G0–G7 release gates and work package acceptance criteria.

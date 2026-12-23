@@ -8,9 +8,12 @@ export interface FileExplorerProps {
   activeFileId: FileId | null;
   onSelectFile: (fileId: FileId) => void;
   onCreateFile: () => void;
+  onCreateFolder?: () => void;
+  /** Real folders on disk under the workspace root (shown as context). */
+  folders?: string[];
   onDeleteFile?: (fileId: FileId) => void;
   /** Returns an error message when the rename is rejected, otherwise null. */
-  onRenameFile?: (fileId: FileId, newPath: string) => string | null;
+  onRenameFile?: (fileId: FileId, newPath: string) => string | null | Promise<string | null>;
 }
 
 export const FileExplorer: React.FC<FileExplorerProps> = ({
@@ -18,6 +21,8 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   activeFileId,
   onSelectFile,
   onCreateFile,
+  onCreateFolder,
+  folders = [],
   onDeleteFile,
   onRenameFile,
 }) => {
@@ -39,7 +44,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     setRenameError('');
   };
 
-  const submitRename = (): void => {
+  const submitRename = async (): Promise<void> => {
     if (!renameTarget || !onRenameFile) return;
     const next = renameDraft.trim();
     if (!next) {
@@ -50,7 +55,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
       setRenameTarget(null);
       return;
     }
-    const error = onRenameFile(renameTarget.fileId, next);
+    const error = await onRenameFile(renameTarget.fileId, next);
     if (error) {
       setRenameError(error);
       return;
@@ -68,15 +73,28 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     <aside className="explorer" aria-label="Project files">
       <div className="explorer__header">
         <span className="explorer__title">EXPLORER</span>
-        <button
-          type="button"
-          className="icon-button"
-          onClick={onCreateFile}
-          aria-label="New file"
-          title="New file (Ctrl+N)"
-        >
-          +
-        </button>
+        <div className="explorer__header-actions">
+          {onCreateFolder && (
+            <button
+              type="button"
+              className="icon-button"
+              onClick={onCreateFolder}
+              aria-label="New folder"
+              title="New folder (real folder on disk)"
+            >
+              ⊞
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-button"
+            onClick={onCreateFile}
+            aria-label="New file"
+            title="New file (real file on disk)"
+          >
+            +
+          </button>
+        </div>
       </div>
 
       <div className="explorer__project">
@@ -94,6 +112,19 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           aria-label="Filter files"
         />
       </label>
+
+      {folders.length > 0 && !query.trim() && (
+        <ul className="explorer__list explorer__list--folders" aria-label="Folders">
+          {folders.map((folder) => (
+            <li key={`folder:${folder}`} className="explorer__row explorer__row--folder">
+              <span className="explorer__item explorer__item--folder" title={`${folder}/ (folder on disk)`}>
+                <span className="explorer__folder-icon" aria-hidden="true">▸</span>
+                <span className="explorer__path">{folder}/</span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
 
       <ul className="explorer__list">
         {filtered.map((file) => {

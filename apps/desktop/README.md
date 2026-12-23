@@ -14,14 +14,53 @@ ships a real Windows installer built with **Inno Setup 6**.
   origin (`https://offlinemesh.local`).
 - The full IDE runs offline: 7 themes, 10 languages, tabs, explorer with
   rename/delete, typing presence, LAN/WebRTC pairing and BroadcastChannel sync.
-- An in-process local terminal API on `http://localhost:4000` replaces the
-  Fastify dev server for the demo terminal:
-  - `GET /health`
-  - `POST /api/v1/terminal/run-file` (`.py`, `.js`, `.ts`, `.rb`, `.java`, `.dart`)
-  - `POST /api/v1/terminal/exec` (PowerShell, 30 s timeout, materializes
-    in-browser IDE files into a temp sandbox when referenced by a command)
+- **Real files on disk:** the workspace is mirrored to
+  `%USERPROFILE%\OfflineMesh` through the local API:
+  - New File, New Folder, Create `.env`, Python environment templates, rename,
+    delete and debounced editor autosave all create/modify/remove real files and
+    folders (the explorer lists disk folders too, and the status bar shows
+    `Disk: OfflineMesh`)
+  - files created with the terminal (`touch`, `env`, `mkdir`, shell
+    redirections) are imported into the explorer automatically
+  - existing disk files are loaded on startup; files that were only in
+    IndexedDB are written out as real files
+  - endpoints: `GET /api/v1/workspace/files`, `POST /api/v1/workspace/file/create`,
+    `/file/write`, `/file/rename`, `/file/delete`, `/folder/create`
+- VS Code-style IntelliSense in the editor:
+  - built-in functions/classes with signatures for all 10 languages
+    (e.g. `print`, `len`, `printf`, `std::sort`, `System.out.println`, `puts`,
+    `listOf`, `Scaffold`, `JSON.stringify`…)
+  - snippets that expand with the cursor in the right place
+  - dot-triggered member suggestions (`list.` → `append`, `push`, `add`…)
+  - local functions/classes/variables parsed from the current file, with
+    signatures, plus `.env` keys and language keywords/types
+  - `Ctrl+Space` opens suggestions explicitly; typing shows them automatically.
+- A real, streaming terminal backed by an in-process local API on
+  `http://localhost:4000` (replaces the Fastify dev server):
+  - PowerShell commands stream stdout/stderr live as they run, with a **Stop**
+    button that kills the running process
+  - command suggestions appear above the prompt (Tab accepts, ↑/↓ navigates,
+    Esc dismisses) and history works with ↑/↓
+  - `run` (or `F5`) compiles & runs the active file for
+    `.py .js .ts .tsx .c .cpp .java .kt .kts .rb .dart`
+  - `toolchains` (or `GET /api/v1/terminal/toolchains`) reports which
+    compilers/runtimes are installed and prints the exact `winget` install
+    command for any missing one
+  - `POST /api/v1/terminal/run-file` compiles then runs: `gcc`/`g++` (C/C++),
+    `javac`+`java` (Java), `kotlinc`+`java` (Kotlin), `ruby`, `dart run`,
+    `node` (JS/TS with native type stripping or `tsx`), `python`
+  - `cd` navigates anywhere on the machine (`cd C:\Users\you\Projects`,
+    `cd ~`, `cd ..`, `/d` drive switches); the prompt tracks the real path
+  - `POST /api/v1/terminal/exec` supports `"stream": true` (NDJSON events), 120 s
+    timeout, and materializes in-browser IDE files into a temp sandbox only when
+    a referenced file is not on disk
   - If something else already owns port 4000, the desktop API quietly steps
     aside and uses that server instead.
+- Missing toolchain install commands (run in any terminal):
+  `winget install --id BrechtSanders.WinLibs.MCF.UCRT -e` (GCC/G++),
+  `winget install --id RubyInstallerTeam.Ruby.3.4 -e` (Ruby), and Kotlin
+  compiler from <https://kotlinlang.org/docs/command-line.html> (extract to
+  `%LOCALAPPDATA%\Programs\kotlin` or add `bin` to PATH).
 - External links open in the default browser. `F12` / `Ctrl+Shift+I` toggles
   WebView2 DevTools, `Ctrl+0`/`Ctrl+`+`/`Ctrl+-` controls zoom.
 
@@ -75,9 +114,11 @@ bootstrapper automatically when it is absent.
 
 ## Notes
 
-- Terminal commands run in `%USERPROFILE%\OfflineMesh` (created automatically).
-  In-browser IDE files are materialized into `%TEMP%\offlinemesh-ide-sandbox`
-  when a command references them by filename/path.
+- Terminal commands start in `%USERPROFILE%\OfflineMesh` (created automatically)
+  and can `cd` to any directory on the machine. The explorer mirrors that folder
+  on real disk; in-browser IDE files are only materialized into
+  `%TEMP%\offlinemesh-ide-sandbox` when a command references a file that is not
+  on disk (e.g. the web-only dev server).
 - The remote Hocuspocus sync server and full Fastify API are not bundled; LAN
   peer collaboration and the local terminal work out of the box. To test the
   remote server flow, start the repository's API/sync services separately.

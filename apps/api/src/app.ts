@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -620,6 +620,317 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     return process.cwd();
   };
 
+  const resolveTerminalDir = (raw: string, baseDir: string): string => {
+    let value = (raw ?? '').trim().replace(/^["']|["']$/g, '');
+    if (!value) value = '~';
+    if (value === '~') return os.homedir();
+    if (value.startsWith('~/') || value.startsWith('~\\')) {
+      value = path.join(os.homedir(), value.slice(2));
+    }
+    return path.resolve(path.isAbsolute(value) ? value : path.join(baseDir, value));
+  };
+  const relativeOrAbsolute = (rootDir: string, dir: string): string => {
+    const rel = path.relative(rootDir, dir);
+    if (!rel) return '.';
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return dir;
+    return rel;
+  };
+
+  // --- Real disk workspace endpoints (used by the web IDE when a local backend is available) ---
+  const WORKSPACE_IGNORED_DIRS = new Set([
+    '.git', '.hg', '.svn', 'node_modules', 'dist', 'build', '.venv', 'venv',
+    '__pycache__', '.next', '.dart_tool', '.idea', '.vscode', '.gradle', 'target',
+  ]);
+  const MAX_WORKSPACE_FILE_BYTES = 1024 * 1024;
+  const MAX_WORKSPACE_FILES = 1000;
+  const resolveWorkspaceFile = (rootDir: string, rawPath: unknown): string | null => {
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
+    const cleaned = rawPath.trim().replace(/^[/\\]+/, '');
+    if (!cleaned || path.isAbsolute(cleaned)) return null;
+    const full = path.resolve(rootDir, cleaned);
+    const prefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep;
+    if (full === rootDir || !full.startsWith(prefix)) return null;
+    return full;
+  };
+  const toRelativeWorkspacePath = (rootDir: string, full: string): string =>
+    path.relative(rootDir, full).replace(/\\/g, '/');
+
+  app.get('/api/v1/workspace/files', async () => {
+    const rootDir = resolveWorkspaceRoot();
+    const files: Array<{ path: string; content: string; size: number }> = [];
+    const directories: string[] = [];
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 12 || files.length >= MAX_WORKSPACE_FILES) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (files.length >= MAX_WORKSPACE_FILES) break;
+        const full = path.join(dir, entry.name);
+        try {
+          if (entry.isDirectory()) {
+            if (WORKSPACE_IGNORED_DIRS.has(entry.name)) continue;
+            directories.push(toRelativeWorkspacePath(rootDir, full));
+            walk(full, depth + 1);
+          } else if (entry.isFile()) {
+            const stat = fs.statSync(full);
+            if (stat.size > MAX_WORKSPACE_FILE_BYTES) continue;
+            const bytes = fs.readFileSync(full);
+            if (bytes.includes(0)) continue;
+            files.push({
+              path: toRelativeWorkspacePath(rootDir, full),
+              content: bytes.toString('utf8'),
+              size: stat.size,
+            });
+          }
+        } catch {
+          // Skip unreadable entries.
+        }
+      }
+    };
+    walk(rootDir, 0);
+    files.sort((a, b) => a.path.localeCompare(b.path));
+    directories.sort((a, b) => a.localeCompare(b));
+    return { root: rootDir, files, directories };
+  });
+
+  app.post('/api/v1/workspace/file/create', async (request, reply) => {
+    const body = request.body as { path?: string; content?: string; overwrite?: boolean } | undefined;
+    const rootDir = resolveWorkspaceRoot();
+    const full = resolveWorkspaceFile(rootDir, body?.path);
+    if (!full) return reply.code(400).send({ error: `Invalid workspace path: ${body?.path ?? ''}` });
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+        return reply.code(400).send({ error: `Path is a directory: ${body?.path}` });
+      }
+      const existed = fs.existsSync(full);
+      if (existed && !body?.overwrite) {
+        return {
+          path: toRelativeWorkspacePath(rootDir, full),
+          existed: true,
+          content: fs.readFileSync(full, 'utf8'),
+        };
+      }
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      const content = body?.content ?? '';
+      fs.writeFileSync(full, content, 'utf8');
+      return {
+        path: toRelativeWorkspacePath(rootDir, full),
+        existed,
+        size: Buffer.byteLength(content, 'utf8'),
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: `Could not write ${body?.path}: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  });
+
+  app.post('/api/v1/workspace/file/write', async (request, reply) => {
+    const body = request.body as { path?: string; content?: string } | undefined;
+    const rootDir = resolveWorkspaceRoot();
+    const full = resolveWorkspaceFile(rootDir, body?.path);
+    if (!full) return reply.code(400).send({ error: `Invalid workspace path: ${body?.path ?? ''}` });
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+        return reply.code(400).send({ error: `Path is a directory: ${body?.path}` });
+      }
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      const content = body?.content ?? '';
+      fs.writeFileSync(full, content, 'utf8');
+      return { path: toRelativeWorkspacePath(rootDir, full), size: Buffer.byteLength(content, 'utf8') };
+    } catch (err) {
+      return reply.code(500).send({ error: `Could not write ${body?.path}: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  });
+
+  app.post('/api/v1/workspace/folder/create', async (request, reply) => {
+    const body = request.body as { path?: string } | undefined;
+    const rootDir = resolveWorkspaceRoot();
+    const full = resolveWorkspaceFile(rootDir, body?.path);
+    if (!full) return reply.code(400).send({ error: `Invalid workspace path: ${body?.path ?? ''}` });
+    try {
+      if (fs.existsSync(full) && !fs.statSync(full).isDirectory()) {
+        return reply.code(400).send({ error: `A file already exists at: ${body?.path}` });
+      }
+      fs.mkdirSync(full, { recursive: true });
+      return { path: toRelativeWorkspacePath(rootDir, full), absolutePath: full };
+    } catch (err) {
+      return reply.code(500).send({ error: `Could not create folder ${body?.path}: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  });
+
+  app.post('/api/v1/workspace/file/rename', async (request, reply) => {
+    const body = request.body as { oldPath?: string; newPath?: string; path?: string } | undefined;
+    const rootDir = resolveWorkspaceRoot();
+    const newRaw = body?.newPath ?? body?.path;
+    const oldFull = resolveWorkspaceFile(rootDir, body?.oldPath);
+    const newFull = resolveWorkspaceFile(rootDir, newRaw);
+    if (!oldFull || !newFull) return reply.code(400).send({ error: 'Invalid workspace path' });
+    try {
+      if (!fs.existsSync(oldFull)) {
+        return reply.code(404).send({ error: `Source not found: ${body?.oldPath}` });
+      }
+      if (fs.existsSync(newFull)) {
+        return reply.code(409).send({ error: `A file or folder already exists at: ${newRaw}` });
+      }
+      fs.mkdirSync(path.dirname(newFull), { recursive: true });
+      fs.renameSync(oldFull, newFull);
+      return {
+        oldPath: toRelativeWorkspacePath(rootDir, oldFull),
+        path: toRelativeWorkspacePath(rootDir, newFull),
+      };
+    } catch (err) {
+      return reply.code(500).send({ error: `Could not rename ${body?.oldPath}: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  });
+
+  app.post('/api/v1/workspace/file/delete', async (request, reply) => {
+    const body = request.body as { path?: string } | undefined;
+    const rootDir = resolveWorkspaceRoot();
+    const full = resolveWorkspaceFile(rootDir, body?.path);
+    if (!full) return reply.code(400).send({ error: `Invalid workspace path: ${body?.path ?? ''}` });
+    try {
+      let deleted = false;
+      if (fs.existsSync(full)) {
+        fs.rmSync(full, { recursive: true, force: true });
+        deleted = true;
+      }
+      return { path: toRelativeWorkspacePath(rootDir, full), deleted };
+    } catch (err) {
+      return reply.code(500).send({ error: `Could not delete ${body?.path}: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  });
+
+  const isWinPlatform = process.platform === 'win32';
+  interface ToolRunResult {
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+  }
+  const TOOL_INSTALL_HINTS: Record<string, string> = {
+    python: 'winget install --id Python.Python.3.12 -e',
+    node: 'winget install --id OpenJS.NodeJS.LTS -e',
+    gcc: 'winget install --id BrechtSanders.WinLibs.MCF.UCRT -e',
+    'g++': 'winget install --id BrechtSanders.WinLibs.MCF.UCRT -e',
+    javac: 'winget install --id EclipseAdoptium.Temurin.25.JDK -e',
+    java: 'winget install --id EclipseAdoptium.Temurin.25.JDK -e',
+    kotlinc: 'Download from https://kotlinlang.org/docs/command-line.html (or: scoop install kotlin)',
+    ruby: 'winget install --id RubyInstallerTeam.Ruby.3.4 -e',
+    dart: 'Install Flutter SDK (includes Dart): https://docs.flutter.dev/get-started/install/windows',
+    git: 'winget install --id Git.Git -e',
+    tsx: 'npm install -g tsx',
+  };
+  const findToolOnPath = (name: string): string | null => {
+    if (path.isAbsolute(name)) return fs.existsSync(name) ? name : null;
+    try {
+      const res = spawnSync(isWinPlatform ? 'where' : 'which', [name], { encoding: 'utf8', timeout: 5000 });
+      if (res.status !== 0 || !res.stdout) return null;
+      const first = res.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+      return first ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const runChildProcess = (
+    cmd: string,
+    args: string[],
+    cwd: string,
+    timeoutMs = 30000,
+  ): Promise<ToolRunResult> =>
+    new Promise((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const child = spawn(cmd, args, {
+        cwd,
+        env: process.env,
+        shell: isWinPlatform && /\.(cmd|bat)$/i.test(cmd),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const done = (exitCode: number): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ exitCode, stdout, stderr });
+      };
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch { /* already gone */ }
+        stderr += `\n[Timed out after ${Math.round(timeoutMs / 1000)}s]`;
+        done(124);
+      }, timeoutMs);
+      child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8'); });
+      child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+      child.on('error', (err) => { stderr += err.message; done(1); });
+      child.on('close', (code) => done(code ?? 0));
+    });
+  const runTool = async (
+    name: string,
+    args: string[],
+    cwd: string,
+    timeoutMs = 30000,
+  ): Promise<ToolRunResult> => {
+    const resolved = findToolOnPath(name);
+    if (!resolved) {
+      return {
+        exitCode: 127,
+        stdout: '',
+        stderr:
+          `Toolchain missing: '${name}' was not found in PATH.\n` +
+          `Install it with: ${TOOL_INSTALL_HINTS[name] ?? "install it and add it to PATH"}\n` +
+          'After installing, run `toolchains` in the terminal to verify.',
+      };
+    }
+    return runChildProcess(resolved, args, cwd, timeoutMs);
+  };
+
+  app.get('/api/v1/terminal/toolchains', async (_request, reply) => {
+    if (process.env.NODE_ENV === 'production') {
+      return reply.code(403).send({ error: 'Terminal execution is disabled in production' });
+    }
+    const specs = [
+      { id: 'python', label: 'Python', cmd: 'python', versionArg: '--version' },
+      { id: 'node', label: 'Node.js', cmd: 'node', versionArg: '--version' },
+      { id: 'gcc', label: 'GCC (C)', cmd: 'gcc', versionArg: '--version' },
+      { id: 'g++', label: 'G++ (C++)', cmd: 'g++', versionArg: '--version' },
+      { id: 'javac', label: 'Java (javac)', cmd: 'javac', versionArg: '-version' },
+      { id: 'kotlinc', label: 'Kotlin (kotlinc)', cmd: 'kotlinc', versionArg: '-version' },
+      { id: 'ruby', label: 'Ruby', cmd: 'ruby', versionArg: '--version' },
+      { id: 'dart', label: 'Dart / Flutter', cmd: 'dart', versionArg: '--version' },
+      { id: 'git', label: 'Git', cmd: 'git', versionArg: '--version' },
+    ];
+    const toolchains = specs.map((spec) => {
+      const resolved = findToolOnPath(spec.cmd);
+      let version = '';
+      if (resolved) {
+        try {
+          const res = spawnSync(resolved, [spec.versionArg], {
+            encoding: 'utf8',
+            timeout: 8000,
+            shell: isWinPlatform && /\.(cmd|bat)$/i.test(resolved),
+          });
+          const first = `${res.stdout ?? ''}\n${res.stderr ?? ''}`
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find(Boolean);
+          version = (first ?? 'installed').slice(0, 100);
+        } catch {
+          version = 'installed';
+        }
+      }
+      return {
+        id: spec.id,
+        label: spec.label,
+        installed: Boolean(resolved),
+        path: resolved ?? '',
+        version,
+        installHint: TOOL_INSTALL_HINTS[spec.cmd] ?? '',
+      };
+    });
+    return { toolchains };
+  });
+
   app.post('/api/v1/terminal/exec', async (request, reply) => {
     if (process.env.NODE_ENV === 'production') {
       return reply.code(403).send({ error: 'Terminal execution is disabled in production' });
@@ -628,6 +939,7 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       command?: string;
       cwd?: string;
       ideFiles?: Array<{ path: string; content: string }>;
+      stream?: boolean;
     } | undefined;
     const command = body?.command?.trim();
     if (!command) {
@@ -635,9 +947,16 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     }
 
     const rootDir = resolveWorkspaceRoot();
-    const requestedCwd = body?.cwd ? path.resolve(rootDir, body.cwd) : rootDir;
+    let requestedCwd = rootDir;
+    if (body?.cwd && body.cwd !== '.') {
+      try {
+        requestedCwd = resolveTerminalDir(body.cwd, rootDir);
+      } catch {
+        requestedCwd = rootDir;
+      }
+    }
     const safeCwd =
-      requestedCwd.startsWith(rootDir) && fs.existsSync(requestedCwd) && fs.statSync(requestedCwd).isDirectory()
+      fs.existsSync(requestedCwd) && fs.statSync(requestedCwd).isDirectory()
         ? requestedCwd
         : rootDir;
 
@@ -664,39 +983,143 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       }
     }
 
+    const streamRequested = Boolean(body?.stream);
+    let streamStarted = false;
+    const ensureStream = () => {
+      if (!streamStarted) {
+        streamStarted = true;
+        reply.hijack();
+        reply.raw.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type',
+          Connection: 'close',
+        });
+      }
+      return reply.raw;
+    };
+    const writeStreamEvent = (evt: Record<string, unknown>): void => {
+      try {
+        reply.raw.write(`${JSON.stringify(evt)}\n`);
+      } catch {
+        // Client disconnected.
+      }
+    };
+    const endStream = (exitCode: number, dir: string, stderrText?: string): void => {
+      if (stderrText) writeStreamEvent({ type: 'stderr', text: `${stderrText}\n` });
+      writeStreamEvent({
+        type: 'exit',
+        exitCode,
+        cwd: dir,
+        relativeCwd: relativeOrAbsolute(rootDir, dir),
+      });
+      try {
+        reply.raw.end();
+      } catch {
+        // Already closed.
+      }
+    };
+
     // Handle `cd <dir>` directly so directory state persists across commands.
     const cdMatch = /^cd(?:\s+(.+))?$/i.exec(command);
     if (cdMatch) {
-      const targetArg = cdMatch[1]?.trim().replace(/^["']|["']$/g, '') ?? '';
+      let targetArg = cdMatch[1]?.trim().replace(/^["']|["']$/g, '') ?? '';
+      if (/^\/d\s+/i.test(targetArg)) targetArg = targetArg.replace(/^\/d\s+/i, '').trim();
+      let cdExit = 0;
+      let cdError = '';
+      let cdDir = safeCwd;
       if (!targetArg || targetArg === '~') {
-        return { exitCode: 0, stdout: '', stderr: '', cwd: rootDir, relativeCwd: '.' };
+        cdDir = os.homedir();
+      } else {
+        let nextDir = '';
+        try {
+          nextDir = resolveTerminalDir(targetArg, safeCwd);
+        } catch {
+          nextDir = '';
+        }
+        if (!nextDir) {
+          cdExit = 1;
+          cdError = `cd: invalid directory: ${targetArg}`;
+        } else if (!fs.existsSync(nextDir) || !fs.statSync(nextDir).isDirectory()) {
+          cdExit = 1;
+          cdError = `cd: no such directory: ${targetArg}`;
+        } else {
+          cdDir = nextDir;
+        }
       }
-      const nextDir = path.resolve(safeCwd, targetArg);
-      if (!nextDir.startsWith(rootDir)) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: 'cd: cannot navigate outside workspace root',
-          cwd: safeCwd,
-          relativeCwd: path.relative(rootDir, safeCwd) || '.',
-        };
-      }
-      if (!fs.existsSync(nextDir) || !fs.statSync(nextDir).isDirectory()) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: `cd: no such directory: ${targetArg}`,
-          cwd: safeCwd,
-          relativeCwd: path.relative(rootDir, safeCwd) || '.',
-        };
+      if (streamRequested) {
+        ensureStream();
+        endStream(cdExit, cdExit === 0 ? cdDir : safeCwd, cdError || undefined);
+        return;
       }
       return {
-        exitCode: 0,
+        exitCode: cdExit,
         stdout: '',
-        stderr: '',
-        cwd: nextDir,
-        relativeCwd: path.relative(rootDir, nextDir) || '.',
+        stderr: cdError,
+        cwd: cdExit === 0 ? cdDir : safeCwd,
+        relativeCwd: relativeOrAbsolute(rootDir, cdExit === 0 ? cdDir : safeCwd),
       };
+    }
+
+    if (streamRequested) {
+      const raw = ensureStream();
+      const child = isWinPlatform
+        ? spawn(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; ${command}`,
+            ],
+            { cwd: execCwd, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
+          )
+        : spawn('/bin/sh', ['-c', command], {
+            cwd: execCwd,
+            env: process.env,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+      let finished = false;
+      let clientClosed = false;
+      raw.on('close', () => {
+        clientClosed = true;
+        if (!finished) {
+          try {
+            child.kill();
+          } catch {
+            // Already exited.
+          }
+        }
+      });
+      const finish = (exitCode: number): void => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (!clientClosed) endStream(exitCode, safeCwd);
+      };
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          // Already exited.
+        }
+        writeStreamEvent({ type: 'stderr', text: '\n[Process timed out after 120s]\n' });
+        finish(124);
+      }, 120_000);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (!clientClosed) writeStreamEvent({ type: 'stdout', text: chunk.toString('utf8') });
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (!clientClosed) writeStreamEvent({ type: 'stderr', text: chunk.toString('utf8') });
+      });
+      child.on('error', (err) => {
+        writeStreamEvent({ type: 'stderr', text: `${err.message}\n` });
+        finish(1);
+      });
+      child.on('close', (code) => finish(code ?? 0));
+      return;
     }
 
     return await new Promise((resolve) => {
@@ -727,7 +1150,7 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
           stdout,
           stderr,
           cwd: safeCwd,
-          relativeCwd: path.relative(rootDir, safeCwd) || '.',
+          relativeCwd: relativeOrAbsolute(rootDir, safeCwd),
         });
       };
 
@@ -780,52 +1203,161 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     fs.writeFileSync(targetFile, content, 'utf8');
 
     const ext = path.extname(filePath).toLowerCase();
-    let cmd = '';
-    let args: string[] = [];
-    if (ext === '.py') {
-      cmd = 'python';
-      args = [targetFile];
-    } else if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
-      cmd = 'node';
-      args = [targetFile];
-    } else if (ext === '.ts' || ext === '.tsx') {
-      const tsxBin = path.join(resolveWorkspaceRoot(), 'node_modules', '.bin', process.platform === 'win32' ? 'tsx.cmd' : 'tsx');
-      cmd = fs.existsSync(tsxBin) ? tsxBin : 'npx';
-      args = fs.existsSync(tsxBin) ? [targetFile] : ['tsx', targetFile];
-    } else {
-      return {
-        exitCode: 0,
-        stdout: `Saved ${filePath} (${content.length} bytes). Direct runner supports .py, .js, .ts files.`,
-        stderr: '',
-      };
-    }
+    const runId = crypto.randomBytes(4).toString('hex');
+    const compileThenRun = async (
+      compiler: string,
+      compileArgs: string[],
+      cwd: string,
+      compileTimeoutMs: number,
+      runner: string,
+      runArgs: string[],
+      runTimeoutMs: number,
+      cleanupDir?: string,
+      cleanupFile?: string,
+    ): Promise<ToolRunResult> => {
+      const compile = await runTool(compiler, compileArgs, cwd, compileTimeoutMs);
+      try {
+        if (compile.exitCode !== 0) {
+          return {
+            exitCode: compile.exitCode,
+            stdout: compile.stdout,
+            stderr: compile.stderr || compile.stdout,
+          };
+        }
+        const run = await runTool(runner, runArgs, cwd, runTimeoutMs);
+        const warnings = `${compile.stdout}${compile.stderr}`.trim();
+        return {
+          exitCode: run.exitCode,
+          stdout: run.stdout,
+          stderr: warnings.length > 0 ? `${warnings}\n${run.stderr}` : run.stderr,
+        };
+      } finally {
+        if (cleanupFile) {
+          try { if (fs.existsSync(cleanupFile)) fs.unlinkSync(cleanupFile); } catch { /* ignore */ }
+        }
+        if (cleanupDir) {
+          try { if (fs.existsSync(cleanupDir)) fs.rmSync(cleanupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      }
+    };
 
-    return await new Promise((resolve) => {
-      const child = spawn(cmd, args, {
-        cwd: sandboxDir,
-        env: process.env,
-        shell: process.platform === 'win32' && cmd.endsWith('.cmd'),
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '';
-      let stderr = '';
-      let settled = false;
-      const done = (exitCode: number) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ exitCode, stdout, stderr });
-      };
-      const timer = setTimeout(() => {
-        child.kill();
-        stderr += '\n[Timed out after 15s]';
-        done(124);
-      }, 15_000);
-      child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8'); });
-      child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
-      child.on('error', (err) => { stderr += err.message; done(1); });
-      child.on('close', (code) => done(code ?? 0));
-    });
+    if (ext === '.py') {
+      return await runTool('python', [targetFile], sandboxDir, 30000);
+    }
+    if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+      return await runTool('node', [targetFile], sandboxDir, 30000);
+    }
+    if (ext === '.ts' || ext === '.tsx') {
+      const localTsx = path.join(
+        resolveWorkspaceRoot(),
+        'node_modules',
+        '.bin',
+        isWinPlatform ? 'tsx.cmd' : 'tsx',
+      );
+      if (fs.existsSync(localTsx)) {
+        return await runChildProcess(localTsx, [targetFile], sandboxDir, 60000);
+      }
+      if (findToolOnPath('tsx')) {
+        return await runTool('tsx', [targetFile], sandboxDir, 60000);
+      }
+      if (ext === '.ts') {
+        // Node 22.6+/24 strips TypeScript types natively.
+        return await runTool('node', [targetFile], sandboxDir, 30000);
+      }
+      return await runTool('npx', ['--yes', 'tsx', targetFile], sandboxDir, 90000);
+    }
+    if (ext === '.c') {
+      const outExe = path.join(sandboxDir, `out-${runId}.exe`);
+      return await compileThenRun(
+        'gcc',
+        ['-std=c11', '-Wall', '-O2', '-o', outExe, targetFile, '-lm'],
+        sandboxDir,
+        60000,
+        outExe,
+        [],
+        30000,
+        undefined,
+        outExe,
+      );
+    }
+    if (ext === '.cpp' || ext === '.cc' || ext === '.cxx') {
+      const outExe = path.join(sandboxDir, `out-${runId}.exe`);
+      return await compileThenRun(
+        'g++',
+        ['-std=c++17', '-Wall', '-O2', '-o', outExe, targetFile],
+        sandboxDir,
+        60000,
+        outExe,
+        [],
+        30000,
+        undefined,
+        outExe,
+      );
+    }
+    if (ext === '.java') {
+      const baseName = path.basename(targetFile, '.java');
+      let className = baseName;
+      const cls = /\bpublic\s+(?:final\s+|abstract\s+|sealed\s+)?class\s+([A-Za-z_]\w*)/.exec(content);
+      if (cls?.[1]) className = cls[1];
+      if (className !== baseName) {
+        // javac requires public class names to match the file name; the
+        // single-file source launcher accepts any file name.
+        return await runTool('java', [targetFile], sandboxDir, 30000);
+      }
+      const classesDir = path.join(sandboxDir, `classes-${runId}`);
+      fs.mkdirSync(classesDir, { recursive: true });
+      let mainClass = className;
+      const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(content);
+      if (pkg?.[1]) mainClass = `${pkg[1]}.${className}`;
+      return await compileThenRun(
+        'javac',
+        ['-encoding', 'UTF-8', '-d', classesDir, targetFile],
+        sandboxDir,
+        60000,
+        'java',
+        ['-cp', classesDir, mainClass],
+        30000,
+        classesDir,
+      );
+    }
+    if (ext === '.kt' || ext === '.kts') {
+      if (ext === '.kts') {
+        return await runTool('kotlinc', ['-script', targetFile], sandboxDir, 90000);
+      }
+      const outJar = path.join(sandboxDir, `out-${runId}.jar`);
+      return await compileThenRun(
+        'kotlinc',
+        [targetFile, '-include-runtime', '-d', outJar],
+        sandboxDir,
+        120000,
+        'java',
+        ['-jar', outJar],
+        30000,
+        undefined,
+        outJar,
+      );
+    }
+    if (ext === '.rb') {
+      return await runTool('ruby', [targetFile], sandboxDir, 30000);
+    }
+    if (ext === '.dart') {
+      if (content.includes('package:flutter/')) {
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr:
+            'This file imports Flutter (package:flutter/...), which needs a Flutter project.\n' +
+            'Standalone Dart files run directly. Create a Flutter app with `flutter create my_app`, ' +
+            'copy lib/ files into it, then run `flutter run`.',
+        };
+      }
+      return await runTool('dart', ['run', targetFile], sandboxDir, 60000);
+    }
+    return {
+      exitCode: 0,
+      stdout: `Saved ${filePath} (${content.length} bytes). Compile & run supports .py, .js, .ts, .tsx, .c, .cpp, .java, .kt, .rb, .dart files.`,
+      stderr: '',
+    };
   });
 
   return app;

@@ -10,6 +10,7 @@ import { FileId, SyncState } from '@offlinemesh/contracts';
 import {
   deriveSyncState,
   getCollaborativeFileDocName,
+  normalizeProjectPath,
 } from '@offlinemesh/crdt-engine';
 import { ConflictJournal } from '@offlinemesh/conflict-engine';
 import { SyncStatusBadge } from './components/SyncStatusBadge';
@@ -20,7 +21,12 @@ import { ThemePicker } from './components/ThemePicker';
 import { TypingIndicator } from './components/TypingIndicator';
 import { CommandItem, CommandPalette, TextSearchHit } from './components/CommandPalette';
 import { MenuBar, MenuGroup } from './components/MenuBar';
-import { OutputLogEntry, WorkbenchPanel, WorkbenchTab } from './components/WorkbenchPanel';
+import {
+  OutputLogEntry,
+  TerminalRunHooks,
+  WorkbenchPanel,
+  WorkbenchTab,
+} from './components/WorkbenchPanel';
 import {
   NavigatorSidebar,
   NavigatorTab,
@@ -51,6 +57,15 @@ import {
   WorkspaceFileSession,
   workspaceStore,
 } from './workspace/store';
+import {
+  createDiskFile,
+  createDiskFolder,
+  deleteDiskPath,
+  fetchBackendHealth,
+  listDiskWorkspace,
+  renameDiskPath,
+  writeDiskFile,
+} from './workspace/disk';
 
 const INITIAL_PEER_STATUS: PeerMeshStatus = {
   state: 'idle',
@@ -135,6 +150,11 @@ export const App: React.FC = () => {
   const [panelOpen, setPanelOpen] = useState<boolean>(false);
   const [panelTab, setPanelTab] = useState<WorkbenchTab>('terminal');
   const [terminalCwd, setTerminalCwd] = useState<string>('.');
+  const [diskFolders, setDiskFolders] = useState<string[]>([]);
+  const [diskRoot, setDiskRoot] = useState<string>('');
+  const diskEnabledRef = useRef(false);
+  const diskRootRef = useRef('');
+  const dirtyDiskFilesRef = useRef<Set<FileId>>(new Set());
   const [outputLogs, setOutputLogs] = useState<OutputLogEntry[]>(() => [
     {
       id: 'init-1',
@@ -168,6 +188,22 @@ export const App: React.FC = () => {
     (activeFile
       ? getCollaborativeFileDocName(DEMO_PROJECT_ID, activeFile.fileId)
       : 'offlinemesh:project:demo-project:file:…');
+  const activeFileRef = useRef(activeFile);
+  const activeSessionRef = useRef(activeSession);
+  activeFileRef.current = activeFile;
+  activeSessionRef.current = activeSession;
+
+  const appendLog = useCallback((source: string, message: string): void => {
+    setOutputLogs((prev) => [
+      ...prev.slice(-99),
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toLocaleTimeString(),
+        source,
+        message,
+      },
+    ]);
+  }, []);
 
   useEffect(() => {
     applyTheme(themeId);
@@ -219,11 +255,25 @@ export const App: React.FC = () => {
         setSettingsOpen((open) => !open);
       } else if (mod && key === 's') {
         event.preventDefault();
-        if (activeSession) {
-          void activeSession.persistence.flush().then((ok) => {
+        const session = activeSessionRef.current;
+        const file = activeFileRef.current;
+        if (session) {
+          const path = file?.path;
+          const diskTask =
+            diskEnabledRef.current && path
+              ? writeDiskFile(path, session.text.toString())
+                  .then(() => true)
+                  .catch(() => false)
+              : Promise.resolve(true);
+          void Promise.all([session.persistence.flush(), diskTask]).then(([ok, diskOk]) => {
             if (ok) {
               setLocalPersisted(true);
-              appendLog('Save', `Flushed ${activeFile?.path ?? 'file'} to IndexedDB.`);
+              appendLog(
+                'Save',
+                diskOk && diskEnabledRef.current && path
+                  ? `Saved ${path} to disk (${diskRootRef.current}) and IndexedDB.`
+                  : `Flushed ${path ?? 'file'} to IndexedDB.`,
+              );
             }
           });
         }
@@ -424,49 +474,147 @@ export const App: React.FC = () => {
     serverAcked: cloudStatus.state === 'synced' ? true : undefined,
   });
 
-  const handleCreateFileWithContent = useCallback((path: string, template = ''): void => {
-    const existing = workspaceStore.getSnapshot().files.find((f) => f.path === path);
-    if (existing) {
-      setActiveFileId(existing.fileId);
-      return;
-    }
-    try {
-      const record = workspaceStore.createFile(path);
-      if (template) {
-        const session = workspaceStore.getSession(record.fileId);
-        if (session && session.text.length === 0) {
-          session.text.insert(0, template);
+  const handleCreateFileWithContent = useCallback(
+    async (path: string, template = ''): Promise<boolean> => {
+      let normalized: string;
+      try {
+        normalized = normalizeProjectPath(path.trim());
+      } catch (error) {
+        window.alert(error instanceof Error ? error.message : 'Invalid file path');
+        return false;
+      }
+      const existing = workspaceStore.getSnapshot().files.find((f) => f.path === normalized);
+      if (existing) {
+        openFileTab(existing.fileId);
+        return true;
+      }
+
+      // Create the file on the real disk first when the desktop backend is active.
+      let content = template;
+      let createdOnDisk = false;
+      if (diskEnabledRef.current) {
+        try {
+          const created = await createDiskFile(normalized, template, false);
+          createdOnDisk = true;
+          if (created.existed) content = created.content ?? '';
+        } catch (error) {
+          window.alert(error instanceof Error ? error.message : 'Could not create file on disk');
+          return false;
         }
       }
-      openFileTab(record.fileId);
-    } catch (error) {
-      window.alert(error instanceof Error ? error.message : 'Could not create file');
-    }
-  }, [openFileTab]);
+
+      try {
+        const record = workspaceStore.createFile(normalized);
+        if (content) {
+          workspaceStore.setFileContent(record.fileId, content);
+        }
+        openFileTab(record.fileId);
+        if (createdOnDisk) {
+          appendLog('File', `Created ${record.path} on disk (${diskRootRef.current})`);
+          dirtyDiskFilesRef.current.delete(record.fileId);
+          void listDiskWorkspace().then((disk) => {
+            if (disk) setDiskFolders(disk.directories);
+          });
+        }
+        return true;
+      } catch (error) {
+        if (createdOnDisk) {
+          void deleteDiskPath(normalized).catch(() => undefined);
+        }
+        window.alert(error instanceof Error ? error.message : 'Could not create file');
+        return false;
+      }
+    },
+    [appendLog, openFileTab],
+  );
 
   const handleCreateFile = useCallback((): void => {
     const name = window.prompt('New file path (e.g. .env or src/utils/format.py):');
     if (!name?.trim()) return;
-    handleCreateFileWithContent(name);
+    void handleCreateFileWithContent(name);
   }, [handleCreateFileWithContent]);
 
-  const handleRenameFile = useCallback((fileId: FileId, newPath: string): string | null => {
-    const trimmed = newPath.trim();
-    if (!trimmed) return 'File path is required.';
-    const duplicate = workspaceStore
-      .getSnapshot()
-      .files.find((file) => file.path === trimmed && file.fileId !== fileId);
-    if (duplicate) return `A file already exists at "${trimmed}".`;
-    const updated = workspaceStore.renameFile(fileId, trimmed);
-    if (!updated) {
-      return 'That file path is invalid or already unavailable.';
-    }
-    return null;
+  const refreshDiskFolders = useCallback(async (): Promise<void> => {
+    if (!diskEnabledRef.current) return;
+    const disk = await listDiskWorkspace();
+    if (disk) setDiskFolders(disk.directories);
   }, []);
 
-  const handleDeleteFile = useCallback((fileId: FileId): void => {
-    workspaceStore.deleteFile(fileId);
-  }, []);
+  const handleCreateFolder = useCallback((): void => {
+    void (async () => {
+      const name = window.prompt('New folder path (e.g. src/utils):');
+      if (!name?.trim()) return;
+      if (!diskEnabledRef.current) {
+        window.alert('Folders are written to disk only in the desktop app.');
+        return;
+      }
+      try {
+        const result = await createDiskFolder(name.trim());
+        appendLog(
+          'Folder',
+          `Created real folder ${result.path}${result.absolutePath ? ` (${result.absolutePath})` : ''}`,
+        );
+        setDiskFolders((prev) =>
+          prev.includes(result.path) ? prev : [...prev, result.path].sort((a, b) => a.localeCompare(b)),
+        );
+      } catch (error) {
+        window.alert(error instanceof Error ? error.message : 'Could not create folder');
+      }
+    })();
+  }, [appendLog]);
+
+  const handleRenameFile = useCallback(
+    async (fileId: FileId, newPath: string): Promise<string | null> => {
+      const trimmed = newPath.trim();
+      if (!trimmed) return 'File path is required.';
+      const current = workspaceStore.getFile(fileId);
+      if (!current) return 'File not found.';
+      const duplicate = workspaceStore
+        .getSnapshot()
+        .files.find((file) => file.path === trimmed && file.fileId !== fileId);
+      if (duplicate) return `A file already exists at "${trimmed}".`;
+      const updated = workspaceStore.renameFile(fileId, trimmed);
+      if (!updated) {
+        return 'That file path is invalid or already unavailable.';
+      }
+      if (diskEnabledRef.current) {
+        try {
+          await renameDiskPath(current.path, updated.path);
+          appendLog('File', `Renamed ${current.path} → ${updated.path} on disk`);
+          void listDiskWorkspace().then((disk) => {
+            if (disk) setDiskFolders(disk.directories);
+          });
+        } catch (error) {
+          // Revert the in-memory rename so explorer and disk stay consistent.
+          workspaceStore.renameFile(fileId, current.path);
+          return error instanceof Error ? error.message : 'Could not rename file on disk';
+        }
+      }
+      return null;
+    },
+    [appendLog],
+  );
+
+  const handleDeleteFile = useCallback(
+    (fileId: FileId): void => {
+      const current = workspaceStore.getFile(fileId);
+      if (!current || !diskEnabledRef.current) {
+        workspaceStore.deleteFile(fileId);
+        return;
+      }
+      void (async () => {
+        try {
+          await deleteDiskPath(current.path);
+          dirtyDiskFilesRef.current.delete(fileId);
+          workspaceStore.deleteFile(fileId);
+          appendLog('File', `Deleted ${current.path} from disk`);
+        } catch (error) {
+          window.alert(error instanceof Error ? error.message : 'Could not delete file on disk');
+        }
+      })();
+    },
+    [appendLog],
+  );
 
   const handleActivity = useCallback((): void => {
     if (activeFileId) {
@@ -504,17 +652,146 @@ export const App: React.FC = () => {
     workspaceStore.setUserName(name);
   }, []);
 
-  const appendLog = useCallback((source: string, message: string): void => {
-    setOutputLogs((prev) => [
-      ...prev.slice(-99),
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: new Date().toLocaleTimeString(),
-        source,
-        message,
-      },
-    ]);
+  const flushDirtyDiskFiles = useCallback(async (): Promise<void> => {
+    if (!diskEnabledRef.current) return;
+    const ids = Array.from(dirtyDiskFilesRef.current);
+    for (const id of ids) {
+      dirtyDiskFilesRef.current.delete(id);
+      const live = workspaceStore.getFile(id);
+      const session = workspaceStore.getSession(id);
+      if (!live || live.status !== 'active' || !session) continue;
+      try {
+        await writeDiskFile(live.path, session.text.toString());
+      } catch {
+        // Disk sync is best-effort; a failed write must not break editing.
+      }
+    }
   }, []);
+
+  const refreshDiskWorkspace = useCallback(async (): Promise<void> => {
+    if (!diskEnabledRef.current) return;
+    const disk = await listDiskWorkspace();
+    if (!disk) return;
+    let imported = 0;
+    for (const file of disk.files) {
+      const exists = workspaceStore.listFiles().some((record) => record.path === file.path);
+      if (exists) continue;
+      try {
+        const record = workspaceStore.createFile(file.path);
+        workspaceStore.setFileContent(record.fileId, file.content);
+        dirtyDiskFilesRef.current.delete(record.fileId);
+        imported += 1;
+      } catch {
+        // Ignore paths the CRDT manifest rejects.
+      }
+    }
+    setDiskFolders(disk.directories);
+    if (imported > 0) {
+      appendLog('Disk', `Imported ${imported} new file(s) created via terminal.`);
+    }
+  }, [appendLog]);
+
+  // One-time startup sync between the CRDT workspace and real files on disk.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const health = await fetchBackendHealth();
+      if (cancelled || !health || health.mode !== 'desktop') return;
+      await workspaceStore.whenReady();
+      if (cancelled) return;
+      const disk = await listDiskWorkspace();
+      if (cancelled || !disk) return;
+
+      diskEnabledRef.current = true;
+      diskRootRef.current = disk.root;
+      setDiskRoot(disk.root);
+
+      const diskByPath = new Map(disk.files.map((file) => [file.path, file.content]));
+      // Import real disk files that are not in the CRDT manifest yet.
+      for (const file of disk.files) {
+        const exists = workspaceStore.listFiles().some((record) => record.path === file.path);
+        if (exists) continue;
+        try {
+          const record = workspaceStore.createFile(file.path);
+          workspaceStore.setFileContent(record.fileId, file.content);
+          dirtyDiskFilesRef.current.delete(record.fileId);
+        } catch {
+          // Skip paths the manifest rejects.
+        }
+      }
+
+      let written = 0;
+      let loaded = 0;
+      for (const record of workspaceStore.listFiles()) {
+        const session = await workspaceStore.whenSessionSynced(record.fileId);
+        if (cancelled) return;
+        if (!session) continue;
+        const current = session.text.toString();
+        if (diskByPath.has(record.path)) {
+          const diskContent = diskByPath.get(record.path) ?? '';
+          if (current !== diskContent) {
+            workspaceStore.setFileContent(record.fileId, diskContent);
+            dirtyDiskFilesRef.current.delete(record.fileId);
+            loaded += 1;
+          }
+        } else {
+          try {
+            await createDiskFile(record.path, current, false);
+            written += 1;
+          } catch {
+            // Skip files that cannot be written.
+          }
+        }
+      }
+      if (cancelled) return;
+      const refreshed = await listDiskWorkspace();
+      setDiskFolders(refreshed ? refreshed.directories : disk.directories);
+      appendLog(
+        'Disk',
+        `Real workspace at ${disk.root}: ${disk.files.length} file(s) on disk, ${written} written, ${loaded} loaded.`,
+      );
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [appendLog]);
+
+  // Mirror live CRDT edits to real files on disk (debounced).
+  useEffect(() => {
+    const attached = new Set<FileId>();
+    const cleanups: Array<() => void> = [];
+    const timers = new Map<FileId, number>();
+    const attach = (): void => {
+      for (const record of workspaceStore.listFiles()) {
+        if (attached.has(record.fileId)) continue;
+        const session = workspaceStore.getSession(record.fileId);
+        if (!session) continue;
+        attached.add(record.fileId);
+        const observer = (): void => {
+          if (!diskEnabledRef.current) return;
+          dirtyDiskFilesRef.current.add(record.fileId);
+          const existing = timers.get(record.fileId);
+          if (existing) window.clearTimeout(existing);
+          timers.set(
+            record.fileId,
+            window.setTimeout(() => {
+              timers.delete(record.fileId);
+              void flushDirtyDiskFiles();
+            }, 350),
+          );
+        };
+        session.text.observe(observer);
+        cleanups.push(() => session.text.unobserve(observer));
+      }
+    };
+    attach();
+    const unsubscribe = workspaceStore.subscribe(attach);
+    return () => {
+      unsubscribe();
+      cleanups.forEach((fn) => fn());
+      timers.forEach((timer) => window.clearTimeout(timer));
+    };
+  }, [flushDirtyDiskFiles]);
 
   const openPaletteMode = useCallback((prefix: string): void => {
     setPaletteInitialQuery(prefix);
@@ -611,6 +888,7 @@ export const App: React.FC = () => {
     setPanelOpen(true);
     setPanelTab('output');
     appendLog('Run', `Running ${activeFile.path}…`);
+    await flushDirtyDiskFiles();
 
     try {
       const response = await fetch('http://localhost:4000/api/v1/terminal/run-file', {
@@ -659,10 +937,10 @@ export const App: React.FC = () => {
       appendLog('Run', `${activeFile.path} error: ${errMsg}`);
       return `Error: ${errMsg}`;
     }
-  }, [activeFile, activeSession, appendLog]);
+  }, [activeFile, activeSession, appendLog, flushDirtyDiskFiles]);
 
   const handleTerminalCommand = useCallback(
-    async (raw: string): Promise<string> => {
+    async (raw: string, hooks?: TerminalRunHooks): Promise<string> => {
       const parts = raw.trim().split(/\s+/);
       const cmd = parts[0]?.toLowerCase() ?? '';
       const arg = parts.slice(1).join(' ');
@@ -671,29 +949,72 @@ export const App: React.FC = () => {
         case 'help':
           return [
             'Real Shell + OfflineMesh IDE commands:',
-            '  <any shell command>  Runs on local machine via API (e.g. node -v, git status, pnpm test, dir)',
-            '  ide:files            List in-browser CRDT workspace files',
-            '  touch <path>         Create a new file in browser CRDT workspace (e.g. touch .env)',
-            '  run                  Run active JS file in browser sandbox',
-            '  env                  Create .env in browser CRDT workspace',
+            '  <any shell command>  Runs on your machine with live streaming output (node -v, git status, gcc, javac, pnpm test…)',
+            '  cd <dir>             Change directory to any path on this machine (cd ~, cd C:\\Users\\you\\Project)',
+            '  run                  Compile & run the active IDE file (.py .js .ts .c .cpp .java .kt .rb .dart)',
+            '  toolchains           Check which compilers/runtimes are installed and how to install missing ones',
+            `  ide:files            List workspace files (real disk root: ${diskRootRef.current || 'desktop app only'})`,
+            '  touch <path>         Create a real file on disk and open it (e.g. touch .env)',
+            '  env                  Create .env as a real file on disk',
             '  sync                 Show CRDT & server sync status',
             '  ports                Switch to Ports tab',
             '  clear                Clear terminal output',
+            'Tip: press Tab to accept command suggestions, ↑/↓ for history.',
           ].join('\n');
-        case 'ide:files':
-          return files.map((f) => `${f.path}\t(${f.languageId})`).join('\n') || '(empty workspace)';
+        case 'toolchains': {
+          try {
+            const res = await fetch('http://localhost:4000/api/v1/terminal/toolchains');
+            if (!res.ok) {
+              return `[API ${res.status}] ${await res.text()}`;
+            }
+            const data = (await res.json()) as {
+              toolchains?: Array<{
+                id: string;
+                label: string;
+                installed: boolean;
+                version?: string;
+                installHint?: string;
+              }>;
+            };
+            const list = data.toolchains ?? [];
+            if (list.length === 0) return 'No toolchain information returned by the backend.';
+            const lines = ['Toolchain status:'];
+            for (const tool of list) {
+              lines.push(
+                tool.installed
+                  ? `  [OK]      ${tool.label.padEnd(14)} ${tool.version || 'installed'}`
+                  : `  [MISSING] ${tool.label.padEnd(14)} install: ${tool.installHint || 'not found in PATH'}`,
+              );
+            }
+            return lines.join('\n');
+          } catch (err) {
+            return `Could not reach backend at http://localhost:4000 (${err instanceof Error ? err.message : String(err)}).`;
+          }
+        }
+        case 'ide:files': {
+          const diskNote = diskEnabledRef.current
+            ? `\nReal disk root: ${diskRootRef.current}`
+            : '\nDesktop backend not connected: files live in browser storage only.';
+          return (files.map((f) => `${f.path}\t(${f.languageId})`).join('\n') || '(empty workspace)') + diskNote;
+        }
         case 'touch': {
           if (!arg) return 'Usage: touch <path>';
-          handleCreateFileWithContent(arg);
+          const created = await handleCreateFileWithContent(arg);
+          if (!created) return `Could not create ${arg}`;
           appendLog('Terminal', `Created ${arg}`);
-          return `Created ${arg}`;
+          return diskEnabledRef.current
+            ? `Created ${arg} on disk at ${diskRootRef.current}\\${arg.trim().replace(/^[/\\]+/, '').replace(/\//g, '\\')}`
+            : `Created ${arg}`;
         }
         case 'env': {
-          handleCreateFileWithContent(
+          const created = await handleCreateFileWithContent(
             '.env',
             `NODE_ENV=development\nAPI_PORT=4000\nSYNC_PORT=4001\nJWT_SECRET=dev-secret\nDATABASE_URL=postgres://postgres:postgres@localhost:5432/offlinemesh\n`,
           );
-          return 'Created .env in workspace.';
+          if (!created) return 'Could not create .env';
+          return diskEnabledRef.current
+            ? `Created .env on disk at ${diskRootRef.current}\\.env`
+            : 'Created .env in workspace.';
         }
         case 'run':
           return await handleRunActiveFile();
@@ -704,6 +1025,9 @@ export const App: React.FC = () => {
           return 'Switched to Ports tab.';
         default: {
           try {
+            // Make sure shell commands see the latest editor edits on disk.
+            await flushDirtyDiskFiles();
+
             const ideFiles = files
               .map((f) => {
                 const s = workspaceStore.getSession(f.fileId);
@@ -711,15 +1035,73 @@ export const App: React.FC = () => {
               })
               .filter((x): x is { path: string; content: string } => x !== null);
 
+            const useStream = Boolean(hooks?.onOutput);
             const response = await fetch('http://localhost:4000/api/v1/terminal/exec', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ command: raw, cwd: terminalCwd, ideFiles }),
+              body: JSON.stringify({
+                command: raw,
+                cwd: terminalCwd,
+                ideFiles,
+                stream: useStream,
+              }),
+              signal: hooks?.signal,
             });
             if (!response.ok) {
               const errText = await response.text();
               return `[API ${response.status}] ${errText}`;
             }
+
+            const contentType = response.headers.get('content-type') ?? '';
+            if (useStream && contentType.includes('ndjson') && response.body) {
+              const reader = response.body.getReader();
+              const decoder = new TextDecoder();
+              let buffer = '';
+              let exitCode = 0;
+              let sawOutput = false;
+
+              const handleStreamLine = (line: string): void => {
+                if (!line.trim()) return;
+                let evt: {
+                  type?: string;
+                  text?: string;
+                  exitCode?: number;
+                  relativeCwd?: string;
+                };
+                try {
+                  evt = JSON.parse(line) as typeof evt;
+                } catch {
+                  return;
+                }
+                if (evt.type === 'stdout' || evt.type === 'stderr') {
+                  const text = evt.text ?? '';
+                  if (text) {
+                    sawOutput = true;
+                    hooks?.onOutput?.(text, evt.type);
+                  }
+                } else if (evt.type === 'exit') {
+                  exitCode = evt.exitCode ?? 0;
+                  if (evt.relativeCwd) setTerminalCwd(evt.relativeCwd);
+                }
+              };
+
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() ?? '';
+                for (const line of lines) handleStreamLine(line);
+              }
+              buffer += decoder.decode();
+              if (buffer.trim()) handleStreamLine(buffer);
+
+              appendLog('Terminal', `$ ${raw} (exit ${exitCode})`);
+              await refreshDiskWorkspace();
+              if (sawOutput) return '';
+              return exitCode === 0 ? '' : `(exit ${exitCode})`;
+            }
+
             const result = (await response.json()) as {
               exitCode: number;
               stdout: string;
@@ -733,8 +1115,13 @@ export const App: React.FC = () => {
               .filter(Boolean)
               .join('\n');
             appendLog('Terminal', `$ ${raw} (exit ${result.exitCode})`);
+            await refreshDiskWorkspace();
             return combined || (result.exitCode === 0 ? '' : `(exit ${result.exitCode})`);
           } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') {
+              appendLog('Terminal', `$ ${raw} (stopped)`);
+              throw err;
+            }
             return `Could not reach backend terminal at http://localhost:4000 (${err instanceof Error ? err.message : String(err)}).`;
           }
         }
@@ -744,11 +1131,13 @@ export const App: React.FC = () => {
       appendLog,
       cloudStatus.state,
       files,
+      flushDirtyDiskFiles,
       handleCreateFileWithContent,
       handleRunActiveFile,
       isOnline,
       localPersisted,
       presence.length,
+      refreshDiskWorkspace,
       syncState,
       terminalCwd,
     ],
@@ -764,7 +1153,7 @@ export const App: React.FC = () => {
         id: 'env-python-venv',
         category: 'Python',
         label: 'Python: Create Environment...',
-        description: 'Creates .env + requirements.txt for Python project',
+        description: 'Creates real .env + requirements.txt files on disk',
         keywords: 'python venv environment requirements pip',
         run: () => {
           handleCreateFileWithContent(
@@ -817,9 +1206,17 @@ export const App: React.FC = () => {
         id: 'file-new',
         category: 'File',
         label: 'New File…',
-        description: 'Create any file in the project',
+        description: 'Create a real file on disk and open it',
         keywords: 'create touch add',
         run: handleCreateFile,
+      },
+      {
+        id: 'folder-new',
+        category: 'File',
+        label: 'New Folder…',
+        description: 'Create a real folder on disk inside the workspace',
+        keywords: 'mkdir directory create folder',
+        run: handleCreateFolder,
       },
       {
         id: 'file-package-json',
@@ -1028,6 +1425,7 @@ export const App: React.FC = () => {
     handleCloudDisconnect,
     handleCreateFile,
     handleCreateFileWithContent,
+    handleCreateFolder,
     handleRunActiveFile,
     openFileTab,
     editorSettings.minimap,
@@ -1045,6 +1443,7 @@ export const App: React.FC = () => {
         label: 'File',
         items: [
           { id: 'f-new', label: 'New File…', shortcut: 'Ctrl+K', onSelect: handleCreateFile },
+          { id: 'f-folder', label: 'New Folder…', onSelect: handleCreateFolder },
           {
             id: 'f-env',
             label: 'New .env File',
@@ -1057,16 +1456,28 @@ export const App: React.FC = () => {
           { id: 'f-open', label: 'Open File…', shortcut: 'Ctrl+P', onSelect: () => openPaletteMode('') },
           {
             id: 'f-save',
-            label: 'Save / Flush to IndexedDB',
+            label: 'Save (IndexedDB + real disk)',
             shortcut: 'Ctrl+S',
             divider: true,
             disabled: !activeSession,
             onSelect: () => {
               if (!activeSession) return;
-              void activeSession.persistence.flush().then((ok) => {
+              const path = activeFile?.path;
+              const diskTask =
+                diskEnabledRef.current && path
+                  ? writeDiskFile(path, activeSession.text.toString())
+                      .then(() => true)
+                      .catch(() => false)
+                  : Promise.resolve(true);
+              void Promise.all([activeSession.persistence.flush(), diskTask]).then(([ok, diskOk]) => {
                 if (ok) {
                   setLocalPersisted(true);
-                  appendLog('Save', `Flushed ${activeFile?.path ?? 'file'} to IndexedDB.`);
+                  appendLog(
+                    'Save',
+                    diskOk && diskEnabledRef.current && path
+                      ? `Saved ${path} to disk (${diskRootRef.current}) and IndexedDB.`
+                      : `Flushed ${path ?? 'file'} to IndexedDB.`,
+                  );
                 }
               });
             },
@@ -1298,6 +1709,7 @@ export const App: React.FC = () => {
       editorSettings.wordWrap,
       handleCreateFile,
       handleCreateFileWithContent,
+      handleCreateFolder,
       handleJumpToLine,
       handleRunActiveFile,
       handleTerminalCommand,
@@ -1368,6 +1780,8 @@ export const App: React.FC = () => {
           activeFileId={activeFileId}
           onSelectFile={openFileTab}
           onCreateFile={handleCreateFile}
+          onCreateFolder={handleCreateFolder}
+          folders={diskFolders}
           onRenameFile={handleRenameFile}
           onDeleteFile={handleDeleteFile}
           activeFile={activeFile}
@@ -1520,6 +1934,15 @@ export const App: React.FC = () => {
             <span className={`statusbar__dot statusbar__dot--${peerStatus.state}`} />
             {peerCount > 0 ? `${peerCount} peer${peerCount === 1 ? '' : 's'} connected` : 'Solo session'}
           </span>
+          {diskRoot && (
+            <span
+              className="statusbar__item statusbar__item--disk"
+              title={`Real files on disk: ${diskRoot}`}
+            >
+              <span className="statusbar__dot statusbar__dot--connected" />
+              Disk: {diskRoot.split(/[\\/]/).filter(Boolean).pop() ?? diskRoot}
+            </span>
+          )}
           {cloudConnected && (
             <span className="statusbar__item statusbar__item--cloud">
               <span className="statusbar__dot statusbar__dot--connected" />
