@@ -133,6 +133,8 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     setError('');
     try {
       await mesh.acceptAnswer(answerCode);
+      setAnswerCode('');
+      setInviteCode('');
     } catch (err) {
       showError(err);
     } finally {

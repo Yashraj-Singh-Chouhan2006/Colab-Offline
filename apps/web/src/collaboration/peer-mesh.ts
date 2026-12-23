@@ -330,7 +330,18 @@ export class PeerMesh {
     if (!pc) {
       throw new Error('Create a new invite before accepting an answer.');
     }
+    if (pc.signalingState === 'stable') {
+      // Answer was already applied on this peer connection; treat as idempotent.
+      this.pendingHostPc = null;
+      this.pendingHostChannel = null;
+      return;
+    }
+    if (pc.signalingState !== 'have-local-offer') {
+      throw new Error('Invite is no longer active. Create a new invite and try again.');
+    }
     await pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
+    this.pendingHostPc = null;
+    this.pendingHostChannel = null;
     this.setState('connecting', 'Negotiating the peer connection');
   }
 
