@@ -1,72 +1,70 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { FileId, FileRecord } from '@offlinemesh/contracts';
-import { EditorTab } from '../types/ide';
-import { getBaseName } from '../utils/fileTree';
-import { FileCodeIcon, XIcon } from './Icons';
+import { detectLanguage } from '../languages';
 
 export interface EditorTabsProps {
-  tabs: EditorTab[];
   files: FileRecord[];
   activeFileId: FileId | null;
-  onSelectTab: (fileId: FileId) => void;
-  onCloseTab: (fileId: FileId) => void;
-  onTogglePinTab?: (fileId: FileId) => void;
+  onSelectFile: (fileId: FileId) => void;
+  onCloseTab?: (fileId: FileId) => void;
 }
 
 export const EditorTabs: React.FC<EditorTabsProps> = ({
-  tabs,
   files,
   activeFileId,
-  onSelectTab,
+  onSelectFile,
   onCloseTab,
-  onTogglePinTab,
 }) => {
-  if (tabs.length === 0) return null;
+  const activeRef = useRef<HTMLDivElement | null>(null);
 
-  const fileMap = new Map(files.map((f) => [f.fileId, f]));
+  useEffect(() => {
+    activeRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeFileId]);
 
   return (
-    <div className="editor-tabs" role="tablist" aria-label="Open files">
-      {tabs.map((tab) => {
-        const file = fileMap.get(tab.fileId);
-        if (!file) return null;
-        const isActive = tab.fileId === activeFileId;
-        const label = getBaseName(file.path);
-
+    <div className="tabs" role="tablist" aria-label="Open files">
+      {files.map((file) => {
+        const language = detectLanguage(file.path);
+        const active = file.fileId === activeFileId;
+        const name = file.path.split('/').pop() ?? file.path;
         return (
           <div
-            key={tab.fileId}
-            className={`editor-tab ${isActive ? 'is-active' : ''} ${tab.isPinned ? 'is-pinned' : ''}`}
+            key={file.fileId}
+            ref={active ? activeRef : undefined}
             role="tab"
-            aria-selected={isActive}
+            aria-selected={active}
+            tabIndex={0}
+            className={`tab ${active ? 'is-active' : ''}`}
+            onClick={() => onSelectFile(file.fileId)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onSelectFile(file.fileId);
+              }
+            }}
+            title={file.path}
           >
-            <button
-              type="button"
-              className="editor-tab__btn"
-              onClick={() => onSelectTab(tab.fileId)}
-              onDoubleClick={() => onTogglePinTab?.(tab.fileId)}
-              title={`${file.path}${tab.isDirty ? ' (unsaved changes)' : ''}`}
-            >
-              <FileCodeIcon size={13} className="editor-tab__icon" />
-              <span className="editor-tab__label">{label}</span>
-              {file.status === 'collision' && (
-                <span className="editor-tab__collision" title="Path collision">
-                  !
-                </span>
-              )}
-              {tab.isDirty && (
-                <span className="editor-tab__dirty" aria-label="Unsaved changes" />
-              )}
-            </button>
-            <button
-              type="button"
-              className="editor-tab__close"
-              onClick={() => onCloseTab(tab.fileId)}
-              aria-label={`Close ${label}`}
-              title={`Close ${label}`}
-            >
-              <XIcon size={12} />
-            </button>
+            <span
+              className="tab__dot"
+              style={{ background: language.color }}
+              aria-hidden="true"
+            />
+            <span className="tab__name">{name}</span>
+            {onCloseTab && (
+              <button
+                type="button"
+                className="tab__close"
+                aria-label={`Close ${name}`}
+                title={`Close ${name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(file.fileId);
+                }}
+              >
+                ×
+              </button>
+            )}
+            {active && <span className="tab__active-mark" aria-hidden="true" />}
           </div>
         );
       })}

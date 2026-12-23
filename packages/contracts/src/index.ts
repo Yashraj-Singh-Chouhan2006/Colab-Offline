@@ -1,5 +1,6 @@
 /**
  * Canonical types, contracts, and constants for OfflineMesh (OM-PRD-001 / OM-TRD-001).
+ * Contract Freeze v1.1 (backward-compatible additions for auth, file sessions, and durable acks).
  */
 
 export const WORKSPACE_SCHEMA_VERSION = 1;
@@ -121,6 +122,104 @@ export interface ProjectSummary {
   name: string;
   pinnedOffline: boolean;
   updatedAt: string;
+}
+
+// --- Contract Freeze v1.1 DTOs (Auth, Workspaces, Files, Sessions, Checkpoints, Durable Ack) ---
+
+export interface AuthenticatedUser {
+  userId: UserId;
+  email: string;
+  displayName: string;
+}
+
+export interface AuthRegisterRequest {
+  email: string;
+  password: string;
+  displayName: string;
+}
+
+export interface AuthLoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface AuthRefreshRequest {
+  refreshToken: string;
+}
+
+export interface AuthTokensResponse {
+  user: AuthenticatedUser;
+  accessToken: string;
+  refreshToken: string;
+  expiresInSeconds: number;
+}
+
+export interface WorkspaceRecord {
+  workspaceId: UUID;
+  ownerId: UserId;
+  name: string;
+  createdAt: string;
+}
+
+export interface WorkspaceMemberRecord {
+  workspaceId: UUID;
+  userId: UserId;
+  role: WorkspaceRole;
+  status: 'active' | 'revoked';
+}
+
+export interface CreateWorkspaceRequest {
+  name: string;
+}
+
+export interface CreateProjectRequest {
+  workspaceId: UUID;
+  name: string;
+}
+
+export interface CreateFileRequest {
+  operationId: string;
+  fileId?: FileId;
+  path: string;
+  languageId?: string;
+}
+
+export interface UpdateFileRequest {
+  operationId: string;
+  path?: string;
+  status?: FileRecordStatus;
+}
+
+export interface DeleteFileRequest {
+  operationId: string;
+}
+
+export interface FileSessionResponse {
+  projectId: ProjectId;
+  fileId: FileId;
+  documentName: string;
+  wsUrl: string;
+  token: string;
+}
+
+export interface CheckpointRecord {
+  checkpointId: CheckpointId;
+  projectId: ProjectId;
+  docName: string;
+  reason: string;
+  createdBy: UserId;
+  createdAt: string;
+}
+
+export interface CreateCheckpointRequest {
+  docName?: string;
+  reason?: string;
+}
+
+export interface DurablePersistAck {
+  documentName: string;
+  stateHash: string;
+  persistedAt: string;
 }
 
 /**

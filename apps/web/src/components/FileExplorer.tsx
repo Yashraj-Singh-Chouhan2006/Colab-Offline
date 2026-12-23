@@ -1,66 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import { FileId, FileRecord } from '@offlinemesh/contracts';
-import { FileTreeNode } from '../types/ide';
-import { buildFileTree, collectFolderPaths, filterFilesByQuery } from '../utils/fileTree';
-import {
-  ChevronDownIcon,
-  ChevronRightIcon,
-  EditIcon,
-  FileCodeIcon,
-  FolderIcon,
-  FolderOpenIcon,
-  MoveIcon,
-  PlusIcon,
-  SearchIcon,
-  TrashIcon,
-  XIcon,
-} from './Icons';
-import { EmptyState, LoadingState } from './StateViews';
+import { detectLanguage } from '../languages';
+import { Modal } from './Modal';
 
 export interface FileExplorerProps {
   files: FileRecord[];
   activeFileId: FileId | null;
   isLoading?: boolean;
   onSelectFile: (fileId: FileId) => void;
-  onCreateFile: (path: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
-  onRenameFile: (
-    fileId: FileId,
-    newPath: string,
-  ) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
-  onMoveFile?: (
-    fileId: FileId,
-    targetPath: string,
-  ) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
-  onDeleteFile: (fileId: FileId) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
-}
-
-type ActiveForm =
-  | { mode: 'none' }
-  | { mode: 'create'; value: string; error?: string }
-  | { mode: 'rename'; fileId: FileId; value: string; error?: string }
-  | { mode: 'move'; fileId: FileId; value: string; error?: string };
-
-function getFileExtensionColor(name: string): string {
-  const ext = name.split('.').pop()?.toLowerCase();
-  switch (ext) {
-    case 'ts':
-    case 'tsx':
-      return '#38bdf8';
-    case 'js':
-    case 'jsx':
-      return '#fbbf24';
-    case 'py':
-      return '#34d399';
-    case 'json':
-      return '#f59e0b';
-    case 'html':
-      return '#fb7185';
-    case 'css':
-    case 'scss':
-      return '#a78bfa';
-    default:
-      return '#94a3b8';
-  }
+  onCreateFile: () => void;
+  onDeleteFile?: (fileId: FileId) => void;
+  /** Returns an error message when the rename is rejected, otherwise null. */
+  onRenameFile?: (fileId: FileId, newPath: string) => string | null;
 }
 
 export const FileExplorer: React.FC<FileExplorerProps> = ({
@@ -69,289 +20,181 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   isLoading = false,
   onSelectFile,
   onCreateFile,
-  onRenameFile,
-  onMoveFile,
   onDeleteFile,
+  onRenameFile,
 }) => {
-  const [filterQuery, setFilterQuery] = useState('');
-  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
-    () => new Set(collectFolderPaths(files)),
-  );
-  const [activeForm, setActiveForm] = useState<ActiveForm>({ mode: 'none' });
+  const [query, setQuery] = useState('');
+  const [renameTarget, setRenameTarget] = useState<FileRecord | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameError, setRenameError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<FileRecord | null>(null);
 
-  const filteredFiles = useMemo(
-    () => filterFilesByQuery(files, filterQuery),
-    [files, filterQuery],
-  );
-  const tree = useMemo(() => buildFileTree(filteredFiles), [filteredFiles]);
+  const filtered = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    if (!normalized) return files;
+    return files.filter((file) => file.path.toLowerCase().includes(normalized));
+  }, [files, query]);
 
-  const toggleFolder = (path: string) => {
-    setExpandedFolders((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) {
-        next.delete(path);
-      } else {
-        next.add(path);
-      }
-      return next;
-    });
+  const openRename = (file: FileRecord): void => {
+    setRenameTarget(file);
+    setRenameDraft(file.path);
+    setRenameError('');
   };
 
-  const handleSubmitForm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (activeForm.mode === 'none') return;
-
-    if (activeForm.mode === 'create') {
-      const result = await onCreateFile(activeForm.value);
-      if (!result.ok) {
-        setActiveForm({ ...activeForm, error: result.error ?? 'Could not create file.' });
-        return;
-      }
-      setActiveForm({ mode: 'none' });
+  const submitRename = (): void => {
+    if (!renameTarget || !onRenameFile) return;
+    const next = renameDraft.trim();
+    if (!next) {
+      setRenameError('File path is required.');
       return;
     }
-
-    if (activeForm.mode === 'rename') {
-      const result = await onRenameFile(activeForm.fileId, activeForm.value);
-      if (!result.ok) {
-        setActiveForm({ ...activeForm, error: result.error ?? 'Could not rename file.' });
-        return;
-      }
-      setActiveForm({ mode: 'none' });
+    if (next === renameTarget.path) {
+      setRenameTarget(null);
       return;
     }
-
-    if (activeForm.mode === 'move') {
-      const handler = onMoveFile ?? onRenameFile;
-      const result = await handler(activeForm.fileId, activeForm.value);
-      if (!result.ok) {
-        setActiveForm({ ...activeForm, error: result.error ?? 'Could not move file.' });
-        return;
-      }
-      setActiveForm({ mode: 'none' });
+    const error = onRenameFile(renameTarget.fileId, next);
+    if (error) {
+      setRenameError(error);
+      return;
     }
+    setRenameTarget(null);
   };
 
-  const renderNode = (node: FileTreeNode, depth: number): React.ReactNode => {
-    if (node.kind === 'folder') {
-      const isExpanded = filterQuery.trim().length > 0 || expandedFolders.has(node.path);
-      return (
-        <li key={node.id}>
-          <button
-            type="button"
-            className="tree-row tree-row--folder"
-            style={{ paddingLeft: `${10 + depth * 14}px` }}
-            onClick={() => toggleFolder(node.path)}
-            aria-expanded={isExpanded}
-          >
-            {isExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
-            {isExpanded ? (
-              <FolderOpenIcon size={14} className="tree-icon tree-icon--folder" />
-            ) : (
-              <FolderIcon size={14} className="tree-icon tree-icon--folder" />
-            )}
-            <span className="tree-row__label">{node.name}</span>
-          </button>
-          {isExpanded && node.children.length > 0 && (
-            <ul className="explorer__list">{node.children.map((child) => renderNode(child, depth + 1))}</ul>
-          )}
-        </li>
-      );
-    }
-
-    const file = node.fileRecord!;
-    const isActive = file.fileId === activeFileId;
-    const isEditingThis =
-      (activeForm.mode === 'rename' || activeForm.mode === 'move') &&
-      activeForm.fileId === file.fileId;
-
-    return (
-      <li key={file.fileId} className="tree-item">
-        <div
-          className={`tree-row tree-row--file ${isActive ? 'is-active' : ''}`}
-          style={{ paddingLeft: `${22 + depth * 14}px` }}
-        >
-          <button
-            type="button"
-            className="tree-row__main"
-            onClick={() => onSelectFile(file.fileId)}
-            title={`${file.path} (id: ${file.fileId})`}
-          >
-            <FileCodeIcon
-              size={14}
-              className="tree-icon"
-              strokeWidth={1.8}
-            />
-            <span
-              className="tree-row__label"
-              style={{ color: isActive ? '#f8fafc' : getFileExtensionColor(node.name) === '#94a3b8' ? undefined : undefined }}
-            >
-              {node.name}
-            </span>
-            <span
-              className="tree-row__dot"
-              style={{ backgroundColor: getFileExtensionColor(node.name) }}
-              aria-hidden="true"
-            />
-            {file.status === 'collision' && <span className="tag-collision">collision</span>}
-          </button>
-
-          <div className="tree-row__actions">
-            <button
-              type="button"
-              className="tree-action-btn"
-              onClick={() =>
-                setActiveForm({ mode: 'rename', fileId: file.fileId, value: file.path })
-              }
-              aria-label={`Rename ${file.path}`}
-              title="Rename file"
-            >
-              <EditIcon size={12} />
-            </button>
-            <button
-              type="button"
-              className="tree-action-btn"
-              onClick={() =>
-                setActiveForm({ mode: 'move', fileId: file.fileId, value: file.path })
-              }
-              aria-label={`Move ${file.path}`}
-              title="Move file"
-            >
-              <MoveIcon size={12} />
-            </button>
-            <button
-              type="button"
-              className="tree-action-btn tree-action-btn--danger"
-              onClick={() => {
-                void onDeleteFile(file.fileId);
-              }}
-              aria-label={`Delete ${file.path}`}
-              title="Delete file"
-            >
-              <TrashIcon size={12} />
-            </button>
-          </div>
-        </div>
-
-        {isEditingThis && (
-          <form className="explorer-form" onSubmit={(e) => void handleSubmitForm(e)}>
-            <label className="explorer-form__label">
-              {activeForm.mode === 'rename' ? 'Rename path' : 'Move to path'}
-            </label>
-            <input
-              type="text"
-              className="explorer-form__input"
-              value={activeForm.value}
-              onChange={(e) =>
-                setActiveForm({ ...activeForm, value: e.target.value, error: undefined })
-              }
-              autoFocus
-            />
-            {activeForm.error && <p className="explorer-form__error">{activeForm.error}</p>}
-            <div className="explorer-form__actions">
-              <button type="submit" className="btn btn--primary btn--xs">
-                {activeForm.mode === 'rename' ? 'Rename' : 'Move'}
-              </button>
-              <button
-                type="button"
-                className="btn btn--ghost btn--xs"
-                onClick={() => setActiveForm({ mode: 'none' })}
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        )}
-      </li>
-    );
+  const confirmDelete = (): void => {
+    if (!deleteTarget || !onDeleteFile) return;
+    onDeleteFile(deleteTarget.fileId);
+    setDeleteTarget(null);
   };
 
   return (
-    <aside className="sidebar-panel" aria-label="Project files">
-      <div className="sidebar-panel__header">
-        <span>EXPLORER</span>
+    <aside className="explorer" aria-label="Project files">
+      <div className="explorer__header">
+        <span className="explorer__title">EXPLORER</span>
         <button
           type="button"
-          className="icon-btn icon-btn--sm"
-          onClick={() => setActiveForm({ mode: 'create', value: 'src/' })}
+          className="icon-button"
+          onClick={onCreateFile}
           aria-label="New file"
-          title="New file"
+          title="New file (Ctrl+N)"
         >
-          <PlusIcon size={14} />
+          +
         </button>
       </div>
 
-      <div className="explorer-search">
-        <SearchIcon size={13} className="explorer-search__icon" />
+      <div className="explorer__project">
+        <span className="explorer__chevron">▾</span>
+        <span>offlinemesh-demo</span>
+        <span className="explorer__count">{files.length}</span>
+      </div>
+
+      <label className="explorer__search">
+        <span aria-hidden="true">⌕</span>
         <input
-          type="text"
-          className="explorer-search__input"
-          placeholder="Filter files…"
-          value={filterQuery}
-          onChange={(e) => setFilterQuery(e.target.value)}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Filter files"
           aria-label="Filter files"
         />
-        {filterQuery && (
-          <button
-            type="button"
-            className="tree-action-btn"
-            onClick={() => setFilterQuery('')}
-            aria-label="Clear filter"
-          >
-            <XIcon size={12} />
-          </button>
-        )}
-      </div>
+      </label>
 
-      {activeForm.mode === 'create' && (
-        <form className="explorer-form" onSubmit={(e) => void handleSubmitForm(e)}>
-          <label className="explorer-form__label">New file path</label>
-          <input
-            type="text"
-            className="explorer-form__input"
-            placeholder="src/utils/format.ts"
-            value={activeForm.value}
-            onChange={(e) =>
-              setActiveForm({ ...activeForm, value: e.target.value, error: undefined })
-            }
-            autoFocus
-          />
-          {activeForm.error && <p className="explorer-form__error">{activeForm.error}</p>}
-          <div className="explorer-form__actions">
-            <button type="submit" className="btn btn--primary btn--xs">
-              Create
-            </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--xs"
-              onClick={() => setActiveForm({ mode: 'none' })}
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
+      <ul className="explorer__list">
+        {filtered.map((file) => {
+          const language = detectLanguage(file.path);
+          const active = file.fileId === activeFileId;
+          return (
+            <li key={file.fileId} className={`explorer__row ${active ? 'is-active' : ''}`}>
+              <button
+                type="button"
+                className="explorer__item"
+                onClick={() => onSelectFile(file.fileId)}
+                title={`${file.path} · ${language.label}`}
+              >
+                <span
+                  className="explorer__dot"
+                  style={{ background: language.color }}
+                  aria-hidden="true"
+                />
+                <span className="explorer__path">{file.path}</span>
+                {file.status === 'collision' && <span className="tag-collision">collision</span>}
+              </button>
+              <div className="explorer__actions">
+                {onRenameFile && (
+                  <button
+                    type="button"
+                    className="explorer__action"
+                    onClick={() => openRename(file)}
+                    aria-label={`Rename ${file.path}`}
+                    title="Rename"
+                  >
+                    ✎
+                  </button>
+                )}
+                {onDeleteFile && (
+                  <button
+                    type="button"
+                    className="explorer__action explorer__action--danger"
+                    onClick={() => setDeleteTarget(file)}
+                    aria-label={`Delete ${file.path}`}
+                    title="Delete"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      {filtered.length === 0 && (
+        <div className="explorer__empty">
+          {files.length === 0 ? 'No files yet. Create one to start editing.' : 'No files match that filter.'}
+        </div>
       )}
 
-      <div className="explorer__body">
-        {isLoading ? (
-          <LoadingState compact label="Loading project files…" />
-        ) : tree.length === 0 ? (
-          <EmptyState
-            title={filterQuery ? 'No matching files' : 'No files yet'}
-            description={
-              filterQuery
-                ? `No files match "${filterQuery}".`
-                : 'Create your first source file to start editing offline.'
-            }
-            actionLabel={filterQuery ? undefined : 'Create file'}
-            onAction={filterQuery ? undefined : () => setActiveForm({ mode: 'create', value: 'src/index.ts' })}
-          />
-        ) : (
-          <ul className="explorer__list" role="tree">
-            {tree.map((node) => renderNode(node, 0))}
-          </ul>
+      <Modal
+        open={renameTarget !== null}
+        title="Rename file"
+        description="Moves the existing file; concurrent edits stay attached to it."
+        confirmLabel="Rename"
+        confirmDisabled={!renameDraft.trim()}
+        onConfirm={submitRename}
+        onCancel={() => setRenameTarget(null)}
+      >
+        <label className="field-label" htmlFor="rename-path-input">
+          File path
+        </label>
+        <input
+          id="rename-path-input"
+          className="text-input"
+          value={renameDraft}
+          onChange={(event) => {
+            setRenameDraft(event.target.value);
+            setRenameError('');
+          }}
+          placeholder="src/utils/format.py"
+          spellCheck={false}
+        />
+        {renameError && (
+          <div className="collab-error" role="alert">
+            {renameError}
+          </div>
         )}
-      </div>
+      </Modal>
+
+      <Modal
+        open={deleteTarget !== null}
+        title="Delete file"
+        description={
+          deleteTarget
+            ? `Delete "${deleteTarget.path}" from this workspace? A tombstone is kept so concurrent edits can still be recovered.`
+            : undefined
+        }
+        confirmLabel="Delete"
+        danger
+        onConfirm={confirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </aside>
   );
 };

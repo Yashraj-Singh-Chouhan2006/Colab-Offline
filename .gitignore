@@ -7,6 +7,9 @@ dist/
 build/
 .vite/
 *.tsbuildinfo
+apps/desktop/.cache/
+apps/desktop/build/
+apps/desktop/release/
 
 # Environment & secrets
 .env
