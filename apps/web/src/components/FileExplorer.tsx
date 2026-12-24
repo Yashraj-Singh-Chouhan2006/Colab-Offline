@@ -16,6 +16,40 @@ export interface FileExplorerProps {
   onRenameFile?: (fileId: FileId, newPath: string) => string | null | Promise<string | null>;
 }
 
+const FileExtensionSvg: React.FC<{ path: string; color: string }> = ({ path, color }) => {
+  const base = path.split('/').pop() ?? path;
+  const ext = base.includes('.') ? base.split('.').pop()?.toUpperCase().slice(0, 4) ?? '' : 'TXT';
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0 }}
+    >
+      <path
+        d="M3 1.5h6.5L13 5v9.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1Z"
+        stroke={color}
+        strokeWidth="1.2"
+        fill="rgba(255,255,255,0.03)"
+      />
+      <path d="M9.5 1.5V5H13" stroke={color} strokeWidth="1.2" />
+      <text
+        x="7.5"
+        y="12.2"
+        textAnchor="middle"
+        fill={color}
+        fontSize={ext.length > 3 ? '3.6' : '4.3'}
+        fontWeight="700"
+        fontFamily="ui-monospace, monospace"
+      >
+        {ext}
+      </text>
+    </svg>
+  );
+};
+
 export const FileExplorer: React.FC<FileExplorerProps> = ({
   files,
   activeFileId,
@@ -138,11 +172,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                 onClick={() => onSelectFile(file.fileId)}
                 title={`${file.path} · ${language.label}`}
               >
-                <span
-                  className="explorer__dot"
-                  style={{ background: language.color }}
-                  aria-hidden="true"
-                />
+                <FileExtensionSvg path={file.path} color={language.color} />
                 <span className="explorer__path">{file.path}</span>
                 {file.status === 'collision' && <span className="tag-collision">collision</span>}
               </button>
