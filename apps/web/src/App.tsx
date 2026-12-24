@@ -1582,6 +1582,7 @@ export const App: React.FC = () => {
                     autoRecommendEnabled={editorSettings.autoRecommend}
                     groqConfig={{
                       apiKey: editorSettings.groqApiKey,
+                      fallbackApiKey: editorSettings.groqFallbackApiKey,
                       model: editorSettings.groqModel,
                     }}
                     fontSize={editorSettings.fontSize}

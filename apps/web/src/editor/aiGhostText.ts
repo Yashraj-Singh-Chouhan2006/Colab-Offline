@@ -9,6 +9,7 @@ import {
   keymap,
 } from '@codemirror/view';
 import { detectLanguage } from '../languages';
+import { computeInlineSuggestion } from './inlineSuggest';
 
 interface GhostSuggestion {
   pos: number;
@@ -62,6 +63,7 @@ const ghostTextField = StateField.define<GhostSuggestion | null>({
 
 export interface GroqClientConfig {
   apiKey?: string;
+  fallbackApiKey?: string;
   model?: string;
 }
 
@@ -76,7 +78,53 @@ export function createAiGhostTextExtension(
   const lang = detectLanguage(filePath);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let activeController: AbortController | null = null;
-  let groqUnavailableWithoutKey = false;
+
+  const dispatchGhost = (view: EditorView, pos: number, suggestion: string): void => {
+    if (!suggestion) return;
+    if (view.state.selection.main.head !== pos) return;
+    view.dispatch({
+      effects: setGhostEffect.of({ pos, text: suggestion }),
+    });
+  };
+
+  const fetchDirectGroq = async (
+    apiKey: string,
+    model: string,
+    prefix: string,
+    suffix: string,
+    signal: AbortSignal,
+  ): Promise<string> => {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal,
+      body: JSON.stringify({
+        model,
+        temperature: 0.15,
+        max_tokens: 64,
+        messages: [
+          {
+            role: 'system',
+            content:
+              `You are an inline code autocomplete engine for ${lang.label} (${filePath}). ` +
+              'Return ONLY the exact continuation text to insert at the cursor—no markdown, no backticks, no explanation.',
+          },
+          {
+            role: 'user',
+            content: `<prefix>\n${prefix}\n</prefix>\n<suffix>\n${suffix}\n</suffix>\nComplete at cursor:`,
+          },
+        ],
+      }),
+    });
+    if (!res.ok) return '';
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return (data.choices?.[0]?.message?.content ?? '').replace(/^```[\w]*\n?|```$/g, '');
+  };
 
   const plugin = ViewPlugin.fromClass(
     class {
@@ -88,31 +136,40 @@ export function createAiGhostTextExtension(
           activeController = null;
         }
 
-        const config = getGroqConfig?.();
-        const hasClientKey = Boolean(config?.apiKey?.trim());
-        if (hasClientKey) {
-          groqUnavailableWithoutKey = false;
-        }
-
-        if (
-          (!hasClientKey && groqUnavailableWithoutKey) ||
-          (typeof navigator !== 'undefined' && !navigator.onLine)
-        ) {
-          return;
-        }
-
         const view = update.view;
         const pos = view.state.selection.main.head;
         const docText = view.state.doc.toString();
         const prefix = docText.slice(Math.max(0, pos - 1500), pos);
         const suffix = docText.slice(pos, Math.min(docText.length, pos + 400));
 
-        if (prefix.trim().length < 3) return;
+        if (prefix.trim().length < 2) return;
+
+        // Show instant local ghost suggestion immediately if one matches.
+        const line = view.state.doc.lineAt(pos);
+        const localFallback = computeInlineSuggestion(
+          filePath,
+          docText,
+          line.text,
+          pos - line.from,
+          line.number - 1,
+        );
+        if (localFallback) {
+          dispatchGhost(view, pos, localFallback);
+        }
+
+        const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+        if (isOffline) return;
+
+        const config = getGroqConfig?.();
+        const primaryKey = config?.apiKey?.trim() || '';
+        const fallbackKey = config?.fallbackApiKey?.trim() || '';
+        const model = config?.model || 'openai/gpt-oss-20b';
 
         debounceTimer = setTimeout(async () => {
           const controller = new AbortController();
           activeController = controller;
           try {
+            let suggestion = '';
             const res = await fetch('/api/v1/ai/complete', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -122,28 +179,51 @@ export function createAiGhostTextExtension(
                 languageId: lang.id,
                 prefix,
                 suffix,
-                groqApiKey: config?.apiKey?.trim() || undefined,
-                groqModel: config?.model || undefined,
+                groqApiKey: primaryKey || undefined,
+                groqFallbackApiKey: fallbackKey || undefined,
+                groqModel: model,
               }),
             });
-            if (res.status === 503) {
-              groqUnavailableWithoutKey = true;
-              return;
+
+            if (res.ok) {
+              const data = (await res.json()) as { suggestion?: string };
+              suggestion = data.suggestion ?? '';
             }
-            if (!res.ok) return;
-            const data = (await res.json()) as { suggestion?: string };
-            const suggestion = data.suggestion ?? '';
+
+            // If backend is sleeping/rate-limited/unavailable, try direct Groq with user keys.
+            if (!suggestion && !controller.signal.aborted) {
+              if (primaryKey) {
+                suggestion = await fetchDirectGroq(
+                  primaryKey,
+                  model,
+                  prefix,
+                  suffix,
+                  controller.signal,
+                );
+              }
+              if (!suggestion && fallbackKey && !controller.signal.aborted) {
+                suggestion = await fetchDirectGroq(
+                  fallbackKey,
+                  model,
+                  prefix,
+                  suffix,
+                  controller.signal,
+                );
+              }
+            }
+
+            if (!suggestion && localFallback) {
+              suggestion = localFallback;
+            }
             if (!suggestion || controller.signal.aborted) return;
 
-            if (view.state.selection.main.head === pos) {
-              view.dispatch({
-                effects: setGhostEffect.of({ pos, text: suggestion }),
-              });
-            }
+            dispatchGhost(view, pos, suggestion);
           } catch {
-            // Ignore aborted or offline network errors silently.
+            if (!controller.signal.aborted && localFallback) {
+              dispatchGhost(view, pos, localFallback);
+            }
           }
-        }, 450);
+        }, 420);
       }
 
       destroy(): void {
