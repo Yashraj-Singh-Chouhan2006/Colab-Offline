@@ -8,6 +8,8 @@
  * integrated terminal and external tools see the same project.
  */
 
+import { apiFetch, getApiBase } from '../lib/api-client';
+
 export interface DiskFile {
   path: string;
   content: string;
@@ -20,10 +22,17 @@ export interface DiskWorkspace {
   directories: string[];
 }
 
-const API_BASE = 'http://localhost:4000';
+export class BackendHttpError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'BackendHttpError';
+    this.status = status;
+  }
+}
 
 async function postJson<T>(endpoint: string, body: unknown): Promise<T> {
-  const response = await fetch(`${API_BASE}${endpoint}`, {
+  const response = await apiFetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -39,16 +48,26 @@ async function postJson<T>(endpoint: string, body: unknown): Promise<T> {
       payload && typeof payload === 'object' && 'error' in payload
         ? String((payload as { error?: unknown }).error)
         : `Backend returned ${response.status}`;
-    throw new Error(message);
+    throw new BackendHttpError(message, response.status);
   }
   return payload as T;
 }
 
-export async function fetchBackendHealth(): Promise<{ mode?: string; workspace?: string } | null> {
+export async function fetchBackendHealth(): Promise<{
+  mode?: string;
+  workspace?: string;
+  instanceId?: string;
+  status?: string;
+} | null> {
   try {
-    const response = await fetch(`${API_BASE}/health`);
+    const response = await fetch(`${getApiBase()}/health`, { cache: 'no-cache' });
     if (!response.ok) return null;
-    return (await response.json()) as { mode?: string; workspace?: string };
+    return (await response.json()) as {
+      mode?: string;
+      workspace?: string;
+      instanceId?: string;
+      status?: string;
+    };
   } catch {
     return null;
   }
@@ -56,7 +75,7 @@ export async function fetchBackendHealth(): Promise<{ mode?: string; workspace?:
 
 export async function listDiskWorkspace(): Promise<DiskWorkspace | null> {
   try {
-    const response = await fetch(`${API_BASE}/api/v1/workspace/files`);
+    const response = await apiFetch('/api/v1/workspace/files');
     if (!response.ok) return null;
     return (await response.json()) as DiskWorkspace;
   } catch {
@@ -106,7 +125,29 @@ export async function createDiskProject(params: {
 export async function pickDiskFolder(): Promise<(DiskWorkspace & { cancelled?: false }) | { cancelled: true } | null> {
   try {
     return await postJson('/api/v1/workspace/pick-folder', {});
-  } catch {
-    return null;
+  } catch (error) {
+    // Older/dev API servers don't implement the native picker endpoint; let
+    // the caller fall back to the in-app path dialog in that case.
+    if (error instanceof BackendHttpError && (error.status === 404 || error.status === 405)) {
+      return null;
+    }
+    throw error;
   }
+}
+
+export interface PickedDiskPath {
+  cancelled?: boolean;
+  path?: string;
+  absolutePath?: string;
+  exists?: boolean;
+}
+
+/** Opens the native Windows "Save As" file-explorer dialog rooted in the workspace. */
+export async function pickDiskNewFile(name = 'untitled.txt'): Promise<PickedDiskPath> {
+  return postJson('/api/v1/workspace/pick-new-file', { name });
+}
+
+/** Opens the native Windows folder explorer dialog (with New Folder) rooted in the workspace. */
+export async function pickDiskNewFolder(): Promise<PickedDiskPath> {
+  return postJson('/api/v1/workspace/pick-new-folder', {});
 }

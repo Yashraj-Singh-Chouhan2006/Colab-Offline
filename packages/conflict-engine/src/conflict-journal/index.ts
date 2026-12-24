@@ -7,11 +7,9 @@ import {
   ResolutionStrategy,
   UserId,
 } from '@offlinemesh/contracts';
-import {
-  ConflictReport,
-  DETECTOR_VERSION,
-  toConflictRecord,
-} from '../conflict-detection/index.js';
+import { DETECTOR_VERSION } from '../conflict-detection/types.js';
+import { toConflictRecord } from '../conflict-detection/record-mapper.js';
+import type { ConflictReport } from '../conflict-detection/types.js';
 import { RecoveryResult, applyResolutionStrategy } from '../recovery/index.js';
 import { SnapshotBundle } from '../three-way-merge/index.js';
 

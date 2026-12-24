@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { CloudCollabConfig, CloudCollabStatus } from '../collaboration/cloud-collab';
-import { PeerMesh, PeerMeshStatus, PeerNetworkMode } from '../collaboration/peer-mesh';
+import {
+  PeerMesh,
+  PeerMeshStatus,
+  PeerNetworkMode,
+  isPrivateSignalingBase,
+} from '../collaboration/peer-mesh';
 import { PresencePeer } from '../collaboration/presence';
+import { apiFetch, getApiBase } from '../lib/api-client';
+import { QrCode } from './QrCode';
 
 export interface CollaborationPanelProps {
   open: boolean;
@@ -19,6 +26,21 @@ export interface CollaborationPanelProps {
 }
 
 type PairingRole = 'host' | 'guest';
+
+/** Hides noisy cloudflared log lines and only shows human-friendly tunnel status. */
+function friendlyTunnelMessage(state: string, raw: string): string {
+  const message = raw.trim();
+  if (state === 'idle') return '';
+  if (state === 'error') {
+    return message.startsWith('Tunnel ') || message.startsWith('Internet tunnel')
+      ? message
+      : 'Tunnel failed to start. Check your internet connection and try again.';
+  }
+  if (state === 'running') return 'Internet tunnel active';
+  if (/downloading/i.test(message)) return 'Downloading cloudflared (~55 MB, one-time)…';
+  if (/opening|preparing/i.test(message)) return 'Opening secure internet tunnel…';
+  return 'Preparing secure tunnel (first run downloads cloudflared once)…';
+}
 
 const copyToClipboard = async (text: string): Promise<boolean> => {
   try {
@@ -61,9 +83,7 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
   const [tab, setTab] = useState<'p2p' | 'cloud'>('p2p');
   const [role, setRole] = useState<PairingRole>('host');
   const [inviteCode, setInviteCode] = useState('');
-  const [answerCode, setAnswerCode] = useState('');
   const [joinInvite, setJoinInvite] = useState('');
-  const [joinAnswer, setJoinAnswer] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState('');
@@ -74,6 +94,85 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
   const [cloudToken, setCloudToken] = useState('');
   const [cloudDocumentName, setCloudDocumentName] = useState(activeDocumentName);
   const [nameDraft, setNameDraft] = useState(localUser.name);
+  const [lanUrl, setLanUrl] = useState<string>('');
+  const [lanOrigin, setLanOrigin] = useState<string>('');
+  const [serverDraft, setServerDraft] = useState<string>(mesh?.getSignalingBase() ?? '');
+  const [tunnelState, setTunnelState] = useState<'idle' | 'starting' | 'running' | 'error'>('idle');
+  const [tunnelUrl, setTunnelUrl] = useState<string>('');
+  const [tunnelMessage, setTunnelMessage] = useState<string>('');
+  const [tunnelBusy, setTunnelBusy] = useState<boolean>(false);
+  const isLocalDesktopHost =
+    window.location.hostname === 'offlinemesh.local' ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1';
+
+  const applyTunnelStatus = (data: {
+    state?: string;
+    publicUrl?: string;
+    message?: string;
+  }): void => {
+    const state = (data.state ?? 'idle') as 'idle' | 'starting' | 'running' | 'error';
+    setTunnelState(state);
+    setTunnelMessage(data.message ?? '');
+    const url = data.publicUrl ?? '';
+    setTunnelUrl(url);
+    if (state === 'running' && url) {
+      setServerDraft(url);
+      if (mesh && mesh.getSignalingBase() !== url) {
+        mesh.setSignalingBase(url);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!isLocalDesktopHost) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/v1/tunnel/status');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { state?: string; publicUrl?: string; message?: string };
+        if (!cancelled) {
+          applyTunnelStatus(data);
+          // If localStorage still holds a dead trycloudflare tunnel URL from a
+          // previous session, reset to the local server so 6-letter codes work.
+          if (mesh && mesh.getSignalingBase().includes('.trycloudflare.com')) {
+            const alive = data.state === 'running' && data.publicUrl === mesh.getSignalingBase();
+            if (!alive) {
+              mesh.setSignalingBase('');
+              setServerDraft(mesh.getSignalingBase());
+            }
+          }
+        }
+      } catch {
+        // Tunnel backend not reachable (browser dev mode) — hide nothing.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isLocalDesktopHost, mesh]);
+
+  useEffect(() => {
+    if (tunnelState !== 'starting') return;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await apiFetch('/api/v1/tunnel/status');
+          if (!res.ok) return;
+          const data = (await res.json()) as { state?: string; publicUrl?: string; message?: string };
+          applyTunnelStatus(data);
+        } catch {
+          // Keep polling until the worker reports.
+        }
+      })();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [tunnelState, mesh]);
+
+  useEffect(() => {
+    if (mesh) setServerDraft(mesh.getSignalingBase());
+  }, [mesh]);
 
   useEffect(() => {
     setCloudDocumentName(activeDocumentName);
@@ -82,6 +181,37 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
   useEffect(() => {
     setNameDraft(localUser.name);
   }, [localUser.name]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async (url: string): Promise<boolean> => {
+      try {
+        const response = await fetch(url);
+        if (!response.ok) return false;
+        const data = (await response.json()) as {
+          lanIp?: string | null;
+          lanUrl?: string | null;
+          port?: number;
+        };
+        if (cancelled) return true;
+        if (data.lanUrl) setLanUrl(data.lanUrl);
+        if (data.lanIp) {
+          const port = data.port ? `:${data.port}` : window.location.port ? `:${window.location.port}` : '';
+          setLanOrigin(`${window.location.protocol}//${data.lanIp}${port}`);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    void (async () => {
+      const ok = await load(`${getApiBase()}/api/v1/network/info`);
+      if (!ok) await load('/api/v1/network/info');
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const commitName = (): void => {
     const trimmed = nameDraft.trim().slice(0, 32);
@@ -94,60 +224,161 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     }
   };
 
-  if (!open) return null;
-
-  const [lanOrigin, setLanOrigin] = useState<string>('');
-
-  useEffect(() => {
-    const host = window.location.hostname;
-    if (host !== 'localhost' && host !== '127.0.0.1') return;
-    fetch('/api/v1/network/info')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { lanIp?: string | null } | null) => {
-        if (data?.lanIp) {
-          const port = window.location.port ? `:${window.location.port}` : '';
-          setLanOrigin(`${window.location.protocol}//${data.lanIp}${port}`);
-        }
-      })
-      .catch(() => {
-        // Ignore when API is offline.
-      });
-  }, []);
-
-  const isShortRelayCode = /^[A-Z0-9]{6}$/.test(inviteCode.trim());
-  const shareOrigin = lanOrigin || window.location.origin;
+  const isShortRelayCode = /^[A-Z]{6}$/.test(inviteCode.trim());
+  const activeServer = mesh?.getSignalingBase() ?? '';
+  const serverIsPublic = Boolean(activeServer) && !isPrivateSignalingBase(activeServer);
+  const shareOrigin = (serverIsPublic ? activeServer : '') || lanUrl || lanOrigin || window.location.origin;
   const inviteLink = isShortRelayCode
     ? `${shareOrigin}/?join=${inviteCode.trim()}`
     : '';
+  const tunnelStatusText = friendlyTunnelMessage(tunnelState, tunnelMessage);
+  // Guest input: accept a 6-letter code or a full invite link containing ?join=CODE.
+  const normalizedJoinCode = (() => {
+    const raw = joinInvite.trim();
+    if (/^[A-Za-z]{6}$/.test(raw)) return raw.toUpperCase();
+    try {
+      const parsed = new URL(raw);
+      const join = parsed.searchParams.get('join')?.trim() ?? '';
+      if (/^[A-Za-z]{6}$/.test(join)) return join.toUpperCase();
+    } catch {
+      // Not a URL.
+    }
+    const match = /[?&]join=([A-Za-z]{6})\b/i.exec(raw);
+    return match ? match[1]!.toUpperCase() : null;
+  })();
 
   useEffect(() => {
-    if (!mesh) return;
+    if (!open || !mesh) return;
     const params = new URLSearchParams(window.location.search);
     const joinParam = params.get('join')?.trim().toUpperCase();
-    if (joinParam && /^[A-Z0-9]{6}$/.test(joinParam)) {
+    if (joinParam && /^[A-Z]{6}$/.test(joinParam)) {
       setRole('guest');
       setJoinInvite(joinParam);
       window.history.replaceState({}, '', window.location.pathname);
       setBusy(true);
       mesh
         .acceptInvite(joinParam)
-        .then((code) => setJoinAnswer(code))
-        .catch((err) => showError(err))
+        .catch((err) => setError(err instanceof Error ? err.message : String(err)))
         .finally(() => setBusy(false));
     }
-  }, [mesh]);
+  }, [mesh, open]);
+
+  if (!open) return null;
 
   const showError = (err: unknown): void => {
     setError(err instanceof Error ? err.message : String(err));
+  };
+
+  /**
+   * Starts the built-in cloudflared tunnel (desktop only) and waits until it
+   * reports a public URL, so a 6-letter code works across any distance.
+   */
+  const startTunnelAndWait = async (): Promise<string> => {
+    const res = await apiFetch('/api/v1/tunnel/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (!res.ok) throw new Error(`Tunnel API returned ${res.status}`);
+    let data = (await res.json()) as { state?: string; publicUrl?: string; message?: string };
+    applyTunnelStatus(data);
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      if (data.state === 'running' && data.publicUrl) return data.publicUrl;
+      if (data.state === 'error') {
+        throw new Error(
+          friendlyTunnelMessage('error', data.message ?? '') || 'Internet tunnel failed to start.',
+        );
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      const statusRes = await apiFetch('/api/v1/tunnel/status');
+      if (statusRes.ok) {
+        data = (await statusRes.json()) as typeof data;
+        applyTunnelStatus(data);
+      }
+    }
+    throw new Error(
+      'Internet tunnel did not start in 90s. You can still share the 6-letter code on the same Wi‑Fi, or set a reachable relay server.',
+    );
   };
 
   const handleCreateInvite = async (): Promise<void> => {
     if (!mesh) return;
     setBusy(true);
     setError('');
-    setAnswerCode('');
+    setInviteCode('');
     try {
-      const code = await mesh.createHostInvite();
+      // Always verify the tunnel with the desktop backend before using it:
+      // cloudflared can exit between clicks (or another app window may have
+      // written a dead trycloudflare URL into shared localStorage).
+      let freshTunnelState = tunnelState;
+      let freshTunnelUrl = tunnelUrl;
+      if (isLocalDesktopHost) {
+        try {
+          const statusRes = await apiFetch('/api/v1/tunnel/status');
+          if (statusRes.ok) {
+            const data = (await statusRes.json()) as {
+              state?: 'idle' | 'starting' | 'running' | 'error';
+              publicUrl?: string;
+              message?: string;
+            };
+            applyTunnelStatus(data);
+            freshTunnelState = data.state ?? 'idle';
+            freshTunnelUrl = data.publicUrl ?? '';
+          }
+        } catch {
+          // Browser/dev mode without local API: keep current state.
+        }
+      }
+      const baseBefore = mesh.getSignalingBase();
+      const isStaleTunnel =
+        baseBefore.includes('.trycloudflare.com') &&
+        !(freshTunnelState === 'running' && freshTunnelUrl === baseBefore);
+      if (isStaleTunnel) {
+        mesh.setSignalingBase('');
+        setServerDraft(mesh.getSignalingBase());
+      }
+      if (isLocalDesktopHost && isPrivateSignalingBase(mesh.getSignalingBase())) {
+        try {
+          setTunnelBusy(true);
+          setTunnelState('starting');
+          setTunnelMessage('Starting internet tunnel for a cross-city 6-letter code…');
+          const publicUrl = await startTunnelAndWait();
+          mesh.setSignalingBase(publicUrl);
+          setServerDraft(publicUrl);
+        } catch (tunnelErr) {
+          // Tunnel unavailable (offline/blocked): keep local server, still 6 letters.
+          setTunnelState('error');
+          setTunnelMessage(tunnelErr instanceof Error ? tunnelErr.message : String(tunnelErr));
+        } finally {
+          setTunnelBusy(false);
+        }
+      }
+      let code: string;
+      try {
+        code = await mesh.createHostInvite();
+      } catch (firstErr) {
+        // If the tunnel died right before the POST, start a fresh one and retry once.
+        const canRetry =
+          isLocalDesktopHost &&
+          mesh.getSignalingBase().includes('.trycloudflare.com') &&
+          /Failed to fetch|NetworkError|Load failed/i.test(
+            firstErr instanceof Error ? firstErr.message : String(firstErr),
+          );
+        if (!canRetry) throw firstErr;
+        mesh.setSignalingBase('');
+        setTunnelBusy(true);
+        setTunnelState('starting');
+        setTunnelMessage('Tunnel expired — starting a fresh internet tunnel…');
+        try {
+          const publicUrl = await startTunnelAndWait();
+          mesh.setSignalingBase(publicUrl);
+          setServerDraft(publicUrl);
+        } finally {
+          setTunnelBusy(false);
+        }
+        code = await mesh.createHostInvite();
+      }
       setInviteCode(code);
     } catch (err) {
       showError(err);
@@ -156,14 +387,19 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     }
   };
 
-  const handleAcceptInvite = async (): Promise<void> => {
-    if (!mesh) return;
+  const handleRevokeInvite = async (): Promise<void> => {
+    if (!inviteCode) return;
     setBusy(true);
     setError('');
-    setJoinAnswer('');
     try {
-      const code = await mesh.acceptInvite(joinInvite);
-      setJoinAnswer(code);
+      if (isShortRelayCode && mesh) {
+        const ok = await mesh.revokeHostInvite(inviteCode);
+        if (!ok) {
+          throw new Error('Could not revoke the invite on the server (it may already be expired).');
+        }
+      }
+      setInviteCode('');
+      setCopied('');
     } catch (err) {
       showError(err);
     } finally {
@@ -171,14 +407,67 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     }
   };
 
-  const handleAcceptAnswer = async (): Promise<void> => {
+  const handleApplyServer = (): void => {
+    if (!mesh) return;
+    mesh.setSignalingBase(serverDraft);
+    setServerDraft(mesh.getSignalingBase());
+    setError('');
+  };
+
+  const handleStartTunnel = async (): Promise<void> => {
+    setTunnelBusy(true);
+    setError('');
+    try {
+      const res = await apiFetch('/api/v1/tunnel/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (!res.ok) throw new Error(`Tunnel API returned ${res.status}`);
+      const data = (await res.json()) as { state?: string; publicUrl?: string; message?: string };
+      applyTunnelStatus(data);
+    } catch (err) {
+      setTunnelState('error');
+      setTunnelMessage(
+        err instanceof Error
+          ? err.message
+          : 'Internet tunnel requires the OfflineMesh Desktop app.',
+      );
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleStopTunnel = async (): Promise<void> => {
+    setTunnelBusy(true);
+    try {
+      const res = await apiFetch('/api/v1/tunnel/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { state?: string; publicUrl?: string; message?: string };
+        applyTunnelStatus(data);
+      }
+      if (mesh) {
+        const base = mesh.getSignalingBase();
+        if (base.includes('.trycloudflare.com')) {
+          mesh.setSignalingBase('');
+          setServerDraft(mesh.getSignalingBase());
+        }
+      }
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleAcceptInvite = async (): Promise<void> => {
     if (!mesh) return;
     setBusy(true);
     setError('');
     try {
-      await mesh.acceptAnswer(answerCode);
-      setAnswerCode('');
-      setInviteCode('');
+      await mesh.acceptInvite(joinInvite);
     } catch (err) {
       showError(err);
     } finally {
@@ -243,7 +532,9 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
       <section className="collab-section">
         <div className="collab-section__title">
           <span>In this file</span>
-          <span className="collab-count">{peers.length + 1}</span>
+          <span className="collab-count" title={`${peers.length} remote peer(s) connected`}>
+            {peers.length + 1} online
+          </span>
         </div>
         {onUserNameChange && (
           <label className="name-field">
@@ -349,6 +640,111 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
 
           <section className="collab-section">
             <div className="collab-section__title">
+              <span>Signaling / relay server</span>
+              <span className="collab-badge">{serverIsPublic ? 'REMOTE' : 'LOCAL'}</span>
+            </div>
+            <label className="field-label" htmlFor="collab-server">
+              Reachable URL shared by both devices (optional for LAN / copy-paste pairing)
+            </label>
+            <div className="code-box">
+              <input
+                id="collab-server"
+                className="text-input text-input--compact"
+                value={serverDraft}
+                onChange={(event) => setServerDraft(event.target.value)}
+                placeholder="http://192.168.1.10:4000 or https://collab.example.com"
+              />
+              <button type="button" className="secondary-button" onClick={handleApplyServer}>
+                Apply
+              </button>
+            </div>
+            <p className="collab-hint collab-hint--soft">
+              Works across the internet when both friends use the same reachable OfflineMesh relay server
+              (or a tunnel to it). Localhost only works on this PC. Invite links automatically switch the
+              guest to the host&apos;s server.
+            </p>
+            {isLocalDesktopHost && (
+              <div className="tunnel-box">
+                <div className="tunnel-box__actions">
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={tunnelBusy || tunnelState === 'starting' || tunnelState === 'running'}
+                    onClick={() => void handleStartTunnel()}
+                    title="Creates a free public HTTPS tunnel to this PC so a friend in another city can join from any browser"
+                  >
+                    {tunnelState === 'starting'
+                      ? 'Opening internet tunnel…'
+                      : tunnelState === 'running'
+                        ? 'Internet tunnel active ✓'
+                        : 'Start Internet Tunnel (different city)'}
+                  </button>
+                  {(tunnelState === 'running' || tunnelState === 'starting') && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={tunnelBusy}
+                      onClick={() => void handleStopTunnel()}
+                    >
+                      Stop
+                    </button>
+                  )}
+                </div>
+                {tunnelState === 'starting' && (
+                  <p className="collab-hint collab-hint--soft" role="status" aria-live="polite">
+                    <span className="tunnel-spinner" aria-hidden="true" />
+                    {tunnelStatusText}
+                  </p>
+                )}
+                {tunnelState === 'running' && tunnelUrl && (
+                  <div className="tunnel-public">
+                    <div className="tunnel-public__warning" role="alert">
+                      <strong>Public on the internet.</strong> Anyone with this URL or an invite
+                      link can open the IDE in a browser. Stop the tunnel when you are done.
+                    </div>
+                    <div className="code-box">
+                      <input
+                        aria-label="Public tunnel URL"
+                        className="text-input text-input--compact"
+                        readOnly
+                        value={tunnelUrl}
+                        onFocus={(event) => event.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => void handleCopy('tunnel', tunnelUrl)}
+                      >
+                        {copied === 'tunnel' ? 'Copied ✓' : 'Copy URL'}
+                      </button>
+                    </div>
+                    <div className="tunnel-qr">
+                      <QrCode value={tunnelUrl} size={128} label="Scan to open on phone" />
+                    </div>
+                    <p className="collab-hint collab-hint--soft">
+                      Create an invite below and send the invite link. Your friend can open it in
+                      Chrome/Edge from any city — no install needed.
+                    </p>
+                  </div>
+                )}
+                {tunnelState === 'error' && (
+                  <div className="collab-error" role="alert">
+                    <span>{tunnelStatusText}</span>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void handleStartTunnel()}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="collab-section">
+            <div className="collab-section__title">
               <span>Pair another device</span>
               <span className="collab-badge">WebRTC</span>
             </div>
@@ -377,12 +773,38 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
                   disabled={!mesh || busy}
                   onClick={() => void handleCreateInvite()}
                 >
-                  {busy ? 'Preparing…' : inviteCode ? 'New invite code' : 'Create invite code'}
+                  {busy
+                    ? tunnelState === 'starting' || tunnelBusy
+                      ? 'Starting tunnel & 6-letter code…'
+                      : 'Preparing 6-letter code…'
+                    : inviteCode
+                      ? 'New 6-letter host code'
+                      : 'Create 6-letter host code'}
                 </button>
                 {inviteCode && isShortRelayCode && (
                   <>
+                    <label className="field-label" htmlFor="host-invite-code">
+                      Host code (6 letters) — share with guest
+                    </label>
+                    <div className="code-box">
+                      <input
+                        id="host-invite-code"
+                        aria-label="6-letter host code"
+                        className="text-input"
+                        readOnly
+                        value={inviteCode}
+                        onFocus={(event) => event.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => void handleCopy('invite', inviteCode)}
+                      >
+                        {copied === 'invite' ? 'Copied ✓' : 'Copy code'}
+                      </button>
+                    </div>
                     <label className="field-label" htmlFor="host-invite-link">
-                      Share this short invite link (auto-connects)
+                      Invite link — auto-fills the 6-letter join code (works from any city when tunnel is active)
                     </label>
                     <div className="code-box">
                       <input
@@ -400,63 +822,28 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
                         {copied === 'link' ? 'Copied ✓' : 'Copy link'}
                       </button>
                     </div>
-                    <div className="code-box">
-                      <input
-                        aria-label="6-character invite code"
-                        className="text-input"
-                        readOnly
-                        value={`Code: ${inviteCode}`}
-                        onFocus={(event) => event.currentTarget.select()}
-                      />
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => void handleCopy('invite', inviteCode)}
-                      >
-                        {copied === 'invite' ? 'Copied ✓' : 'Copy code'}
-                      </button>
+                    {!serverIsPublic && (
+                      <p className="collab-hint collab-hint--soft">
+                        Public tunnel is not active right now — this 6-letter code works on the same
+                        Wi‑Fi. For different cities start the Internet Tunnel (or set a reachable
+                        relay server) and create a new code.
+                      </p>
+                    )}
+                    <div className="invite-qr-row">
+                      <QrCode value={inviteLink} size={132} label="Scan to join from phone" />
+                      <p className="collab-hint collab-hint--soft">
+                        Code valid for 15 minutes. Only uppercase letters (A–Z). Revoke it when
+                        everyone has joined.
+                      </p>
                     </div>
-                  </>
-                )}
-                {inviteCode && !isShortRelayCode && (
-                  <>
-                    <label className="field-label" htmlFor="host-invite">
-                      1. Send this offline invite code to the guest
-                    </label>
-                    <div className="code-box">
-                      <textarea
-                        id="host-invite"
-                        readOnly
-                        value={inviteCode}
-                        rows={3}
-                        onFocus={(event) => event.currentTarget.select()}
-                      />
+                    <div className="invite-actions">
                       <button
                         type="button"
-                        className="secondary-button"
-                        onClick={() => void handleCopy('invite', inviteCode)}
+                        className="danger-button"
+                        disabled={busy}
+                        onClick={() => void handleRevokeInvite()}
                       >
-                        {copied === 'invite' ? 'Copied ✓' : 'Copy'}
-                      </button>
-                    </div>
-                    <label className="field-label" htmlFor="host-answer">
-                      2. Paste the guest's answer code
-                    </label>
-                    <div className="code-box">
-                      <textarea
-                        id="host-answer"
-                        value={answerCode}
-                        onChange={(event) => setAnswerCode(event.target.value)}
-                        placeholder="OFFLINEMESH1:…"
-                        rows={3}
-                      />
-                      <button
-                        type="button"
-                        className="primary-button"
-                        disabled={!answerCode.trim() || busy}
-                        onClick={() => void handleAcceptAnswer()}
-                      >
-                        Connect guest
+                        Revoke invite
                       </button>
                     </div>
                   </>
@@ -465,53 +852,56 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
             ) : (
               <div className="pairing-flow">
                 <label className="field-label" htmlFor="guest-invite">
-                  Paste invite link or 6-character code
+                  Join code (6 letters) or invite link
                 </label>
                 <input
                   id="guest-invite"
                   className="text-input"
                   value={joinInvite}
                   onChange={(event) => setJoinInvite(event.target.value)}
-                  placeholder="http://…/?join=K7P9MX or K7P9MX"
+                  placeholder="ABCXYZ or https://…/?join=ABCXYZ"
+                  maxLength={500}
                 />
                 <button
                   type="button"
                   className="primary-button"
-                  disabled={!mesh || !joinInvite.trim() || busy}
+                  disabled={!mesh || !normalizedJoinCode || busy}
                   onClick={() => void handleAcceptInvite()}
                 >
-                  {busy ? 'Connecting…' : 'Connect to host'}
+                  {busy
+                    ? 'Connecting…'
+                    : normalizedJoinCode
+                      ? `Join with ${normalizedJoinCode}`
+                      : 'Connect to host'}
                 </button>
-                {joinAnswer && (
-                  <>
-                    <label className="field-label" htmlFor="guest-answer">
-                      2. Send this answer code back to the host
-                    </label>
-                    <div className="code-box">
-                      <textarea
-                        id="guest-answer"
-                        readOnly
-                        value={joinAnswer}
-                        rows={3}
-                        onFocus={(event) => event.currentTarget.select()}
-                      />
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => void handleCopy('answer', joinAnswer)}
-                      >
-                        {copied === 'answer' ? 'Copied ✓' : 'Copy'}
-                      </button>
-                    </div>
-                  </>
+                {joinInvite.trim() && !normalizedJoinCode && (
+                  <p className="collab-hint collab-hint--soft" role="status">
+                    Enter exactly 6 letters (A–Z) or paste the full invite link.
+                  </p>
                 )}
+                <p className="collab-hint collab-hint--soft">
+                  Same Wi‑Fi: the 6-letter code is enough. Different city: paste the full invite
+                  link from the host (it carries the tunnel address), or set the same relay server.
+                </p>
               </div>
             )}
 
-            {error && <div className="collab-error" role="alert">{error}</div>}
+            {error && (
+              <div className="collab-error" role="alert">
+                <span>{error}</span>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setError('')}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
             <p className="collab-hint collab-hint--soft">
-              Tabs in the same browser connect automatically over BroadcastChannel. Use the codes
-              above for another laptop, phone, or tablet on the same network.
+              Tabs in the same browser connect automatically over BroadcastChannel. Use the
+              6-letter host code or invite link for another laptop, phone, or tablet on the same
+              network or in a different city (with the internet tunnel active).
             </p>
           </section>
         </>

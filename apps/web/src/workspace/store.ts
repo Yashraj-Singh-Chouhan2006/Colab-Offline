@@ -72,218 +72,22 @@ export interface WorkspaceSnapshot {
 
 const SEED_ORIGIN = 'offlinemesh:seed';
 
-interface StarterFile {
-  fileId: FileId;
-  path: string;
-  content: string;
-}
-
-const DEMO_FILES: StarterFile[] = [
-  {
-    fileId: 'file-app',
-    path: 'src/App.tsx',
-    content: `import React from 'react';
-
-type Status = 'offline' | 'syncing' | 'synced';
-
-export const App: React.FC = () => {
-  const [status] = React.useState<Status>('offline');
-
-  return (
-    <main className="shell">
-      <h1>OfflineMesh</h1>
-      <p>Edit together, even when the network disappears.</p>
-      <span data-status={status}>{status}</span>
-    </main>
-  );
-};
-`,
-  },
-  {
-    fileId: 'file-api',
-    path: 'src/api.ts',
-    content: `export interface Workspace {
-  projectId: string;
-  files: string[];
-}
-
-export async function fetchWorkspace(projectId: string): Promise<Workspace> {
-  const response = await fetch('/api/v1/projects/' + projectId);
-  if (!response.ok) {
-    throw new Error('Workspace request failed: ' + response.status);
-  }
-  return response.json() as Promise<Workspace>;
-}
-`,
-  },
-  {
-    fileId: 'file-index-js',
-    path: 'src/index.js',
-    content: `import { createRoot } from 'react-dom/client';
-
-function boot() {
-  const root = createRoot(document.getElementById('root'));
-  root.render(<h1>Hello from OfflineMesh</h1>);
-}
-
-boot();
-`,
-  },
-  {
-    fileId: 'file-python',
-    path: 'src/main.py',
-    content: `from dataclasses import dataclass
-
-
-@dataclass
-class Peer:
-    name: str
-    color: str
-
-
-def greet(peer: Peer) -> str:
-    return f"Hello, {peer.name}! Ready to collaborate offline?"
-
-
-if __name__ == "__main__":
-    print(greet(Peer(name="Tejas", color="#60a5fa")))
-`,
-  },
-  {
-    fileId: 'file-c',
-    path: 'src/hash.c',
-    content: `#include <stdint.h>
-#include <stdio.h>
-
-uint32_t fnv1a(const char *text) {
-  uint32_t hash = 2166136261u;
-  while (*text) {
-    hash ^= (uint8_t)*text++;
-    hash *= 16777619u;
-  }
-  return hash;
-}
-
-int main(void) {
-  printf("%u\\n", fnv1a("offlinemesh"));
-  return 0;
-}
-`,
-  },
-  {
-    fileId: 'file-cpp',
-    path: 'src/engine.cpp',
-    content: `#include <iostream>
-#include <string>
-#include <vector>
-
-class SyncEngine {
- public:
-  void addPeer(const std::string &peer) { peers_.push_back(peer); }
-
-  std::size_t peerCount() const { return peers_.size(); }
-
- private:
-  std::vector<std::string> peers_;
-};
-
-int main() {
-  SyncEngine engine;
-  engine.addPeer("laptop");
-  engine.addPeer("tablet");
-  std::cout << "Connected peers: " << engine.peerCount() << std::endl;
-  return 0;
-}
-`,
-  },
-  {
-    fileId: 'file-java',
-    path: 'src/Main.java',
-    content: `import java.util.List;
-
-public class Main {
-    record Peer(String name, String color) {}
-
-    public static void main(String[] args) {
-        List<Peer> peers = List.of(
-            new Peer("Aarav", "#f472b6"),
-            new Peer("Mira", "#34d399")
-        );
-
-        peers.forEach(peer -> System.out.println(
-            peer.name() + " joined with " + peer.color()
-        ));
-    }
-}
-`,
-  },
-  {
-    fileId: 'file-ruby',
-    path: 'src/app.rb',
-    content: `class Collaboration
-  attr_reader :peers
-
-  def initialize
-    @peers = []
-  end
-
-  def join(name)
-    peers << name
-    puts "#{name} joined the workspace"
-  end
-end
-
-session = Collaboration.new
-session.join("Aarav")
-session.join("Mira")
-`,
-  },
-  {
-    fileId: 'file-dart',
-    path: 'lib/widget.dart',
-    content: `import 'package:flutter/material.dart';
-
-void main() => runApp(const OfflineMeshApp());
-
-class OfflineMeshApp extends StatelessWidget {
-  const OfflineMeshApp({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'OfflineMesh',
-      home: Scaffold(
-        appBar: AppBar(title: const Text('OfflineMesh')),
-        body: const Center(child: Text('Ready to build offline')),
-      ),
-    );
-  }
-}
-`,
-  },
-  {
-    fileId: 'file-kotlin',
-    path: 'src/Main.kt',
-    content: `data class Peer(val name: String, val color: String)
-
-fun main() {
-    val peers = listOf(
-        Peer("Aarav", "#f472b6"),
-        Peer("Mira", "#34d399"),
-    )
-
-    peers.forEach { peer ->
-        println("\${peer.name} is editing with \${peer.color}")
-    }
-}
-`,
-  },
+/**
+ * Files seeded by older OfflineMesh builds. They are removed once on upgrade
+ * so the IDE starts with a clean workspace; new installs never seed them.
+ */
+export const LEGACY_DEMO_PATHS = [
+  'src/App.tsx',
+  'src/api.ts',
+  'src/index.js',
+  'src/main.py',
+  'src/hash.c',
+  'src/engine.cpp',
+  'src/Main.java',
+  'src/app.rb',
+  'lib/widget.dart',
+  'src/Main.kt',
 ];
-
-function getStarterContent(path: string): string {
-  return DEMO_FILES.find((file) => file.path === path)?.content ?? '';
-}
-
 function isPersistenceOrigin(origin: unknown): boolean {
   if (typeof origin === 'string') {
     return /indexeddb|persistence|local-checkpoint/i.test(origin);
@@ -334,31 +138,38 @@ export class WorkspaceStore {
       version: 0,
     };
 
-    // Seed the demo project only after IndexedDB hydration, and only once.
-    // Seeding before hydration would resurrect files the user deleted locally.
+    // New installs start with an empty workspace (no demo files). On upgrade,
+    // remove files that an older build had seeded from the manifest once.
     this.ready = this.manifestPersistence.whenSynced
       .catch(() => false)
       .then(() => {
         if (this.disposed) return;
-        if (this.manifest.meta.get('seeded') !== true && this.manifest.files.size === 0) {
-          this.manifest.doc.transact(() => {
-            for (const file of DEMO_FILES) {
-              this.manifest.createFile({
-                fileId: file.fileId,
-                path: file.path,
-                actorId: DEMO_USER_ID,
-              });
-            }
-            this.manifest.meta.set('seeded', true);
-          }, SEED_ORIGIN);
-        } else if (this.manifest.meta.get('seeded') !== true) {
-          this.manifest.meta.set('seeded', true);
-        }
+        this.removeLegacyDemoFiles();
         this.emit();
       });
   }
 
-  /** Resolves once IndexedDB manifest hydration + first-time demo seeding finished. */
+  private removeLegacyDemoFiles(): void {
+    if (this.manifest.meta.get('legacyDemoCleaned') === true) return;
+    const legacy = new Set(LEGACY_DEMO_PATHS);
+    const stale = this.manifest.listActiveFiles().filter((file) => legacy.has(file.path));
+    try {
+      this.manifest.doc.transact(() => {
+        for (const file of stale) {
+          try {
+            this.manifest.deleteFile(file.fileId, DEMO_USER_ID);
+          } catch {
+            // Already tombstoned.
+          }
+        }
+        this.manifest.meta.set('legacyDemoCleaned', true);
+      }, SEED_ORIGIN);
+    } catch {
+      // Keep the workspace usable even if migration cannot run.
+    }
+  }
+
+  /** Resolves once IndexedDB manifest hydration + legacy cleanup finished. */
   whenReady(): Promise<void> {
     return this.ready;
   }
@@ -439,7 +250,7 @@ export class WorkspaceStore {
       path: normalized,
       actorId: DEMO_USER_ID,
     });
-    this.ensureSession(record, '');
+    this.ensureSession(record);
     this.emit();
     return record;
   }
@@ -554,7 +365,7 @@ export class WorkspaceStore {
     this.manifest.doc.destroy();
   }
 
-  private ensureSession(file: FileRecord, starterOverride?: string): WorkspaceFileSession {
+  private ensureSession(file: FileRecord): WorkspaceFileSession {
     const existing = this.sessions.get(file.fileId);
     if (existing) return existing;
 
@@ -596,23 +407,6 @@ export class WorkspaceStore {
       this.markTyping(file.fileId);
     };
     doc.on('update', updateHandler);
-
-    // Seed only after IndexedDB hydration so a reload cannot duplicate content.
-    void persistence.whenSynced
-      .catch(() => false)
-      .then(() => {
-        if (this.disposed) return;
-        const meta = doc.getMap<unknown>('meta');
-        if (meta.get('initialized') === true) return;
-
-        const starter = starterOverride ?? getStarterContent(file.path);
-        doc.transact(() => {
-          if (text.length === 0 && starter.length > 0) {
-            text.insert(0, starter);
-          }
-          meta.set('initialized', true);
-        }, SEED_ORIGIN);
-      });
 
     return session;
   }

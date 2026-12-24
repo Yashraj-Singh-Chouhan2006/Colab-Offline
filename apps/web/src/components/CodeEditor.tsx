@@ -4,11 +4,13 @@ import { CollaborativeAwareness, getFileText } from '@offlinemesh/crdt-engine';
 import { yCollab, ySyncAnnotation } from 'y-codemirror.next';
 import { EditorState } from '@codemirror/state';
 import { EditorView, basicSetup } from 'codemirror';
-import { getLanguageExtension } from '../languages';
+import { detectLanguage, getLanguageExtension } from '../languages';
 import { toCodeMirrorAwareness } from '../collaboration/awareness-adapter';
 import { createSmartAutocomplete, WorkspaceSymbolProvider } from '../editor/autocomplete';
 import { createAiGhostTextExtension, GroqClientConfig } from '../editor/aiGhostText';
 import { createTypingEffectsExtension } from '../editor/typingEffects';
+import { formatWithPrettier } from '../extensions/prettier';
+import { formatWithExtension } from '../extensions/host';
 
 export interface CursorPosition {
   line: number;
@@ -43,6 +45,7 @@ export interface CodeEditorProps {
   wordWrap?: boolean;
   onActivity?: () => void;
   onCursorChange?: (position: CursorPosition) => void;
+  onFormatNotice?: (message: string) => void;
   getWorkspaceSymbols?: WorkspaceSymbolProvider;
 }
 
@@ -109,6 +112,7 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
   wordWrap = false,
   onActivity,
   onCursorChange,
+  onFormatNotice,
   getWorkspaceSymbols,
 }, ref) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -116,6 +120,7 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
   const undoManagerRef = useRef<Y.UndoManager | null>(null);
   const onActivityRef = useRef(onActivity);
   const onCursorChangeRef = useRef(onCursorChange);
+  const onFormatNoticeRef = useRef(onFormatNotice);
   const getWorkspaceSymbolsRef = useRef(getWorkspaceSymbols);
   const groqConfigRef = useRef(groqConfig);
 
@@ -235,15 +240,67 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
     formatDocument: () => {
       const view = viewRef.current;
       if (!view) return;
-      const text = view.state.doc.toString();
-      const formatted = text
+      const original = view.state.doc.toString();
+      const trimmed = original
         .split('\n')
         .map((line) => line.replace(/[ \t]+$/g, ''))
         .join('\n');
-      if (formatted !== text) {
-        view.dispatch({ changes: { from: 0, to: text.length, insert: formatted } });
-      }
-      view.focus();
+      void (async () => {
+        let formatted = trimmed;
+        let notice = 'Trimmed trailing whitespace.';
+        let edits: Array<{ from: number; to: number; insert: string }> | null = null;
+
+        // 1. Active extension runtime formatters (real VS Code API providers).
+        try {
+          const extResult = await formatWithExtension({
+            text: original,
+            path: filePath,
+            languageId: detectLanguage(filePath).id,
+            line: 0,
+            character: 0,
+            tabSize,
+            insertSpaces: true,
+          });
+          if (extResult && extResult.edits.length > 0) {
+            edits = extResult.edits
+              .map((edit) => ({
+                from: Math.max(0, Math.min(original.length, edit.from)),
+                to: Math.max(0, Math.min(original.length, edit.to)),
+                insert: edit.insert,
+              }))
+              .sort((a, b) => b.from - a.from);
+            notice = `Formatted with ${extResult.extensionName}.`;
+          }
+        } catch (err) {
+          notice = `Extension formatter failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+
+        // 2. Built-in Prettier bridge when installed and no extension formatter ran.
+        if (!edits) {
+          try {
+            const result = await formatWithPrettier(original, filePath, { tabWidth: tabSize });
+            if (result.formatted !== null) {
+              formatted = result.formatted;
+              notice = 'Formatted with Prettier.';
+            } else if (result.reason) {
+              notice = result.reason;
+            }
+          } catch (err) {
+            notice = `Format failed: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+
+        const current = view.state.doc.toString();
+        if (current === original) {
+          if (edits && edits.length > 0) {
+            view.dispatch({ changes: edits });
+          } else if (formatted !== original) {
+            view.dispatch({ changes: { from: 0, to: original.length, insert: formatted } });
+          }
+        }
+        onFormatNoticeRef.current?.(notice);
+        view.focus();
+      })();
     },
     undo: () => {
       undoManagerRef.current?.undo();
@@ -262,7 +319,11 @@ export const CodeEditor = React.forwardRef<CodeEditorHandle, CodeEditorProps>(({
     focus: () => {
       viewRef.current?.focus();
     },
-  }), [tabSize]);
+  }), [filePath, tabSize]);
+
+  useEffect(() => {
+    onFormatNoticeRef.current = onFormatNotice;
+  }, [onFormatNotice]);
 
   useEffect(() => {
     onActivityRef.current = onActivity;

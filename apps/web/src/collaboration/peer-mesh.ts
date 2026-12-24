@@ -1,6 +1,7 @@
 import * as Y from 'yjs';
 import { WorkspaceStore, WorkspaceUser } from '../workspace/store';
 import { clearRemoteAwareness, updateRemoteAwareness } from './remote-awareness';
+import { apiFetch, getApiBase } from '../lib/api-client';
 
 export type PeerNetworkMode = 'lan' | 'internet';
 export type PeerRole = 'host' | 'guest' | null;
@@ -88,24 +89,95 @@ interface SignalingPayload {
 
 const SIGNAL_PREFIX = 'OFFLINEMESH1:';
 const COMPACT_PREFIX = 'CO1:';
-const SHORT_CODE_RE = /^[A-Z0-9]{6}$/;
+/** Host / join codes are always exactly 6 uppercase letters (A-Z). */
+const SHORT_CODE_RE = /^[A-Z]{6}$/;
 const BROADCAST_CHANNEL = 'offlinemesh:workspace';
+const COLLAB_SERVER_KEY = 'offlinemesh.collabServer';
+const LOCAL_API_BASE = getApiBase();
 
-function extractShortCode(input: string): string | null {
+/** True for localhost / LAN / .local addresses that guests in other cities cannot reach. */
+export function isPrivateSignalingBase(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'offlinemesh.local') {
+      return true;
+    }
+    if (host.endsWith('.local')) return true;
+    if (host.startsWith('192.168.') || host.startsWith('10.')) return true;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** Parses a 6-letter code or an invite URL (`...?join=CODE`) plus its origin. */
+function parseInvite(input: string): { code: string; origin?: string } | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
   if (SHORT_CODE_RE.test(trimmed.toUpperCase())) {
-    return trimmed.toUpperCase();
+    return { code: trimmed.toUpperCase() };
   }
   try {
     const url = new URL(trimmed);
     const join = url.searchParams.get('join')?.trim().toUpperCase();
-    if (join && SHORT_CODE_RE.test(join)) return join;
+    if (join && SHORT_CODE_RE.test(join)) {
+      return { code: join, origin: url.origin };
+    }
   } catch {
     // Not a URL.
   }
-  const match = /[?&]join=([A-Za-z0-9]{6})\b/i.exec(trimmed);
-  return match ? match[1].toUpperCase() : null;
+  const match = /[?&]join=([A-Za-z]{6})\b/i.exec(trimmed);
+  if (!match) return null;
+  return { code: match[1]!.toUpperCase() };
+}
+
+function defaultSignalingBase(): string {
+  try {
+    if (window.location.hostname === 'offlinemesh.local') return LOCAL_API_BASE;
+    return window.location.origin;
+  } catch {
+    return LOCAL_API_BASE;
+  }
+}
+
+function readStoredSignalingBase(): string {
+  try {
+    const stored = window.localStorage.getItem(COLLAB_SERVER_KEY)?.trim();
+    if (stored) {
+      const normalized = stored.replace(/\/+$/, '');
+      // If the desktop shell moved to a fallback loopback port (or the stored
+      // value is malformed), follow the current local API instead of a stale
+      // localhost URL.
+      if (isLoopbackUrl(normalized)) {
+        if (normalized !== LOCAL_API_BASE) {
+          window.localStorage.setItem(COLLAB_SERVER_KEY, LOCAL_API_BASE);
+          return LOCAL_API_BASE;
+        }
+      }
+      try {
+        const parsed = new URL(normalized);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return normalized;
+      } catch {
+        // Invalid stored value: fall through to the default.
+      }
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+  return defaultSignalingBase();
+}
+
+function isLoopbackUrl(url: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url);
+}
+
+function toWebSocketUrl(base: string, path: string): string {
+  const normalized = base.replace(/\/+$/, '');
+  if (normalized.startsWith('https://')) return `wss://${normalized.slice(8)}${path}`;
+  if (normalized.startsWith('http://')) return `ws://${normalized.slice(7)}${path}`;
+  if (normalized.startsWith('wss://') || normalized.startsWith('ws://')) return `${normalized}${path}`;
+  return `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${normalized}${path}`;
 }
 
 async function compressSdp(sdp: string): Promise<string> {
@@ -223,6 +295,7 @@ export class PeerMesh {
   private readonly relaySockets = new Map<string, WebSocket>();
   private readonly relayTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+  private signalingBase: string = readStoredSignalingBase();
   private broadcastChannel: BroadcastChannel | null = null;
   private pendingHostPc: RTCPeerConnection | null = null;
   private pendingHostChannel: RTCDataChannel | null = null;
@@ -255,6 +328,51 @@ export class PeerMesh {
   setMode(mode: PeerNetworkMode): void {
     this.mode = mode;
     this.emitStatus();
+  }
+
+  getSignalingBase(): string {
+    return this.signalingBase;
+  }
+
+  setSignalingBase(url: string): void {
+    const normalized = url.trim().replace(/\/+$/, '') || defaultSignalingBase();
+    this.signalingBase = normalized;
+    try {
+      window.localStorage.setItem(COLLAB_SERVER_KEY, normalized);
+    } catch {
+      // Best-effort persistence.
+    }
+  }
+
+  /**
+   * Calls a signaling/relay endpoint on the configured collaboration server.
+   * When the app is served over HTTPS (desktop virtual host) and the target is
+   * a plain-HTTP LAN address, the request is tunneled through the local desktop
+   * API server to avoid mixed-content blocking.
+   */
+  private async signalFetch(
+    path: string,
+    init?: RequestInit,
+    baseOverride?: string,
+  ): Promise<Response> {
+    const base = (baseOverride ?? this.signalingBase).replace(/\/+$/, '');
+    const target = `${base}${path}`;
+    // In the HTTPS desktop shell, browser fetch() to public HTTPS tunnels can
+    // fail with a generic "Failed to fetch" (CORS preflight / WebView network
+    // policy). Route every non-loopback signaling request through the desktop
+    // API proxy, which makes the HTTP call from .NET instead.
+    const insideDesktopShell =
+      typeof window !== 'undefined' && window.location.hostname === 'offlinemesh.local';
+    const useDesktopProxy = insideDesktopShell && !isLoopbackUrl(target);
+    if (useDesktopProxy) {
+      try {
+        const proxyPath = `/api/v1/collab/proxy?url=${encodeURIComponent(target)}`;
+        return await apiFetch(proxyPath, init);
+      } catch {
+        // Local desktop API unavailable: try a direct fetch below.
+      }
+    }
+    return fetch(target, init);
   }
 
   start(): void {
@@ -303,10 +421,12 @@ export class PeerMesh {
   }
 
   /**
-   * Creates a WebRTC offer. Paste the returned code into the other device,
-   * then paste that device's answer into `acceptAnswer`.
+   * Creates a WebRTC offer and registers it on the signaling server. Always
+   * returns a 6-letter host code; throws a clear error when no signaling
+   * server is reachable (instead of falling back to a long offline code).
    */
-  async createHostInvite(): Promise<string> {
+  async createHostInvite(_offlineOnly = false): Promise<string> {
+    void _offlineOnly;
     this.role = 'host';
     this.closePendingHost();
     this.setState('waiting', 'Waiting for a guest answer');
@@ -325,24 +445,63 @@ export class PeerMesh {
       throw new Error('Could not create a WebRTC offer.');
     }
 
-    // Try server signaling relay for a 6-character code & auto-connect.
+    let res: Response;
     try {
-      const res = await fetch('/api/v1/collab/invites', {
+      res = await this.signalFetch('/api/v1/collab/invites', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ offerSdp: pc.localDescription.sdp }),
       });
-      if (res.ok) {
-        const { code } = (await res.json()) as { code: string };
-        this.startAnswerPolling(code, pc);
-        this.scheduleRelayFallback(code, pc);
-        return code;
-      }
-    } catch {
-      // Offline fallback: return compact compressed offline code.
+    } catch (err) {
+      this.closePendingHost();
+      throw new Error(
+        `Could not reach the signaling server (${this.signalingBase}): ${
+          err instanceof Error ? err.message : String(err)
+        }. Start the Internet Tunnel or enter a reachable relay server, then try again.`,
+      );
     }
+    if (res.status === 429) {
+      this.closePendingHost();
+      throw new Error('Too many invite attempts — wait a minute and try again.');
+    }
+    if (!res.ok) {
+      this.closePendingHost();
+      const body = await res.text().catch(() => '');
+      throw new Error(
+        `Could not create host code on ${this.signalingBase} (HTTP ${res.status}) ${
+          body ? body.slice(0, 120) : ''
+        }`.trim(),
+      );
+    }
+    const { code } = (await res.json()) as { code: string };
+    const normalizedCode = String(code ?? '').trim().toUpperCase();
+    if (!SHORT_CODE_RE.test(normalizedCode)) {
+      this.closePendingHost();
+      throw new Error('Signaling server returned an invalid host code (expected 6 letters).');
+    }
+    this.startAnswerPolling(normalizedCode, pc);
+    this.scheduleRelayFallback(normalizedCode, pc);
+    return normalizedCode;
+  }
 
-    return compressSdp(pc.localDescription.sdp);
+  /** Revokes a 6-letter host code on the signaling server immediately. */
+  async revokeHostInvite(code: string): Promise<boolean> {
+    const normalized = code.trim().toUpperCase();
+    if (!SHORT_CODE_RE.test(normalized)) return false;
+    try {
+      if (this.answerPollTimer) {
+        clearInterval(this.answerPollTimer);
+        this.answerPollTimer = null;
+      }
+      this.pendingHostPc = null;
+      this.pendingHostChannel = null;
+      const res = await this.signalFetch(`/api/v1/collab/invites/${normalized}`, {
+        method: 'DELETE',
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 
   private startAnswerPolling(code: string, pc: RTCPeerConnection): void {
@@ -360,7 +519,7 @@ export class PeerMesh {
         return;
       }
       try {
-        const res = await fetch(`/api/v1/collab/invites/${code}/answer`);
+        const res = await this.signalFetch(`/api/v1/collab/invites/${code}/answer`);
         if (!res.ok) return;
         const data = (await res.json()) as { ready: boolean; answerSdp: string | null };
         if (data.ready && data.answerSdp) {
@@ -389,13 +548,30 @@ export class PeerMesh {
     this.role = 'guest';
     this.setState('connecting', 'Connecting to host…');
 
-    const shortCode = extractShortCode(invite);
+    const parsedInvite = parseInvite(invite);
+    const shortCode = parsedInvite?.code ?? null;
+    if (parsedInvite?.origin) {
+      // An invite link points at the host's own signaling server (LAN IP or
+      // shared relay). Remember it so subsequent signaling and relay calls hit
+      // the same server, not this device's localhost.
+      this.setSignalingBase(parsedInvite.origin);
+    }
     let offerSdp: string;
 
     if (shortCode) {
-      const res = await fetch(`/api/v1/collab/invites/${shortCode}`);
+      let res: Response;
+      try {
+        res = await this.signalFetch(`/api/v1/collab/invites/${shortCode}`);
+      } catch (err) {
+        throw new Error(
+          `Could not reach collaboration server ${this.signalingBase}: ${err instanceof Error ? err.message : String(err)}. ` +
+            'Ask the host for the full invite link (it contains the tunnel address) or set the same relay server.',
+        );
+      }
       if (!res.ok) {
-        throw new Error(`Invite code "${shortCode}" was not found or expired.`);
+        throw new Error(
+          `Join code "${shortCode}" was not found on ${this.signalingBase}. Codes expire in 15 minutes — paste the full invite link from the host, or make sure both sides use the same relay server/tunnel.`,
+        );
       }
       const data = (await res.json()) as { offerSdp: string };
       offerSdp = data.offerSdp;
@@ -417,7 +593,7 @@ export class PeerMesh {
     }
 
     if (shortCode) {
-      const postRes = await fetch(`/api/v1/collab/invites/${shortCode}/answer`, {
+      const postRes = await this.signalFetch(`/api/v1/collab/invites/${shortCode}/answer`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ answerSdp: pc.localDescription.sdp }),
@@ -627,8 +803,11 @@ export class PeerMesh {
 
   private connectRelayLink(code: string): void {
     if (this.relaySockets.has(code) || typeof WebSocket === 'undefined') return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/api/v1/collab/relay/${code}`;
+    const wsUrl = toWebSocketUrl(this.signalingBase, `/api/v1/collab/relay/${code}`);
+    if (window.location.protocol === 'https:' && wsUrl.startsWith('ws://') && !/^ws:\/\/(localhost|127\.0\.0\.1)/i.test(wsUrl)) {
+      // Browsers block insecure WebSockets from HTTPS pages; keep waiting for WebRTC.
+      return;
+    }
     const ws = new WebSocket(wsUrl);
     this.relaySockets.set(code, ws);
 

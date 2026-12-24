@@ -65,7 +65,7 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     jwtSecret,
     wsUrl,
     tenantId = 'default',
-    corsOrigin = ['http://localhost:5173', 'http://127.0.0.1:5173'],
+    corsOrigin = ['http://localhost:5173', 'http://127.0.0.1:5173', 'https://offlinemesh.local'],
     rateLimitMax = 200,
     logger = false,
   } = options;
@@ -93,6 +93,17 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
 
   app.addHook('onRequest', async () => {
     metrics.requestsTotal += 1;
+  });
+
+  // Collaboration signaling is intentionally callable from any OfflineMesh
+  // desktop app (https://offlinemesh.local) and LAN browser origins.
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (request.url.startsWith('/api/v1/collab') || request.url.startsWith('/api/v1/network')) {
+      reply.header('Access-Control-Allow-Origin', '*');
+      reply.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      reply.header('Access-Control-Allow-Headers', 'Content-Type');
+    }
+    return payload;
   });
 
   const requireAuth = async (request: AuthedRequest, reply: FastifyReply) => {
@@ -697,13 +708,30 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     }
   };
 
+  // Per-IP sliding-window limiter for invite signaling (revoke/answer/poll).
+  const inviteRateBuckets = new Map<string, number[]>();
+  app.addHook('preHandler', async (request, reply) => {
+    if (!request.url.startsWith('/api/v1/collab/invites')) return;
+    const mutating = request.method === 'POST' || request.method === 'DELETE';
+    const key = `${request.ip}:${mutating ? 'mut' : 'read'}`;
+    const now = Date.now();
+    const recent = (inviteRateBuckets.get(key) ?? []).filter((t) => now - t < 60_000);
+    const limit = mutating ? 30 : 240;
+    if (recent.length >= limit) {
+      return reply.code(429).send({ error: 'Too many collaboration requests. Try again shortly.' });
+    }
+    recent.push(now);
+    inviteRateBuckets.set(key, recent);
+  });
+
   app.post('/api/v1/collab/invites', async (request, reply) => {
     pruneExpiredInvites();
     const body = request.body as { offerSdp?: string };
     if (!body?.offerSdp || typeof body.offerSdp !== 'string') {
       return reply.code(400).send({ error: 'offerSdp is required' });
     }
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    // 6 uppercase letters (A-Z, no digits) so host/join codes are always 6 letters.
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
     let code = '';
     for (let i = 0; i < 6; i += 1) {
       code += alphabet[crypto.randomInt(0, alphabet.length)];
@@ -752,8 +780,20 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     return { ready: invite.answerSdp !== null, answerSdp: invite.answerSdp };
   });
 
+  // Revoke an invite code so it can no longer be redeemed.
+  app.delete('/api/v1/collab/invites/:code', async (request, reply) => {
+    pruneExpiredInvites();
+    const { code } = request.params as { code: string };
+    const normalized = code.trim().toUpperCase();
+    if (!collabInvites.has(normalized)) {
+      return reply.code(404).send({ error: 'Invite code not found or expired' });
+    }
+    collabInvites.delete(normalized);
+    return { ok: true, revoked: true };
+  });
+
   // --- LAN IP Discovery for Cross-Device Invite Links ---
-  app.get('/api/v1/network/info', async () => {
+  app.get('/api/v1/network/info', async (request) => {
     const nets = os.networkInterfaces();
     const candidates: string[] = [];
     for (const iface of Object.values(nets)) {
@@ -769,7 +809,10 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       candidates.find((ip) => ip.startsWith('10.')) ??
       candidates[0] ??
       null;
-    return { lanIp, candidates };
+    const address = request.server.server.address();
+    const port = address && typeof address === 'object' ? address.port : Number(process.env.API_PORT ?? 4000);
+    const lanUrl = lanIp ? `http://${lanIp}:${port}` : null;
+    return { lanIp, port, lanUrl, candidates };
   });
 
   // --- WebSocket Relay for Cross-Device PeerMesh Fallback (when WebRTC UDP is blocked) ---
@@ -781,6 +824,10 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     if (!room) {
       room = new Set();
       relayRooms.set(roomCode, room);
+    }
+    if (room.size >= 8) {
+      ws.close(1013, 'Relay room is full');
+      return;
     }
     room.add(ws);
 
@@ -1077,6 +1124,10 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     kotlinc: 'Download from https://kotlinlang.org/docs/command-line.html (or: scoop install kotlin)',
     ruby: 'winget install --id RubyInstallerTeam.Ruby.3.4 -e',
     dart: 'Install Flutter SDK (includes Dart): https://docs.flutter.dev/get-started/install/windows',
+    flutter: 'Install Flutter SDK: https://docs.flutter.dev/get-started/install/windows',
+    go: 'winget install --id GoLang.Go -e',
+    rustc: 'winget install --id Rustlang.Rustup -e',
+    php: 'winget install --id PHP.PHP -e',
     git: 'winget install --id Git.Git -e',
     tsx: 'npm install -g tsx',
   };
@@ -1143,6 +1194,59 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     return runChildProcess(resolved, args, cwd, timeoutMs);
   };
 
+  // --- Git integration (desktop parity) ---
+  const runGit = (args: string[], timeout = 60000) =>
+    spawnSync('git', ['-C', resolveWorkspaceRoot(), ...args], {
+      encoding: 'utf8',
+      timeout,
+      windowsHide: true,
+    });
+
+  app.post('/api/v1/git/status', async () => {
+    const root = resolveWorkspaceRoot();
+    const check = runGit(['rev-parse', '--is-inside-work-tree'], 8000);
+    if (check.status !== 0) {
+      return { isRepo: false, branch: null, files: [], raw: (check.stderr ?? '').trim() };
+    }
+    const status = runGit(['status', '--porcelain=v1', '-b'], 8000);
+    const branchResult = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], 8000);
+    const branch = branchResult.status === 0 ? (branchResult.stdout ?? '').trim() : '';
+    const files = (status.stdout ?? '')
+      .replace(/\r/g, '')
+      .split('\n')
+      .filter((line) => line.length >= 4 && !line.startsWith('##'))
+      .map((line) => ({
+        index: line.slice(0, 1),
+        worktree: line.slice(1, 2),
+        path: line.slice(3).trim(),
+        status: (line.slice(0, 1).trim() || line.slice(1, 2).trim()).trim(),
+      }));
+    return { isRepo: true, branch, files, raw: status.stdout ?? '', root };
+  });
+
+  app.post('/api/v1/git/run', async (request, reply) => {
+    const body = request.body as { args?: unknown } | undefined;
+    const args = Array.isArray(body?.args) ? body.args : null;
+    if (!args || args.length === 0 || args.length > 24) {
+      return reply.code(400).send({ error: 'args must contain 1-24 items' });
+    }
+    const normalized: string[] = [];
+    for (const value of args) {
+      const text = String(value ?? '');
+      if (text.length > 1000 || text.includes('\0')) {
+        return reply.code(400).send({ error: 'Invalid git argument' });
+      }
+      normalized.push(text);
+    }
+    const result = runGit(normalized, 60000);
+    return {
+      exitCode: result.status ?? 1,
+      stdout: result.stdout ?? '',
+      stderr: result.stderr ?? '',
+      ok: result.status === 0,
+    };
+  });
+
   app.get('/api/v1/terminal/toolchains', async (_request, reply) => {
     if (process.env.NODE_ENV === 'production') {
       return reply.code(403).send({ error: 'Terminal execution is disabled in production' });
@@ -1156,6 +1260,7 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       { id: 'kotlinc', label: 'Kotlin (kotlinc)', cmd: 'kotlinc', versionArg: '-version' },
       { id: 'ruby', label: 'Ruby', cmd: 'ruby', versionArg: '--version' },
       { id: 'dart', label: 'Dart / Flutter', cmd: 'dart', versionArg: '--version' },
+      { id: 'go', label: 'Go', cmd: 'go', versionArg: 'version' },
       { id: 'git', label: 'Git', cmd: 'git', versionArg: '--version' },
     ];
     const toolchains = specs.map((spec) => {
@@ -1598,6 +1703,26 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     if (ext === '.rb') {
       return await runTool('ruby', [targetFile], sandboxDir, 30000);
     }
+    if (ext === '.go') {
+      return await runTool('go', ['run', targetFile], sandboxDir, 90000);
+    }
+    if (ext === '.php') {
+      return await runTool('php', [targetFile], sandboxDir, 30000);
+    }
+    if (ext === '.rs') {
+      const outExe = path.join(sandboxDir, `out-${runId}.exe`);
+      return await compileThenRun(
+        'rustc',
+        [targetFile, '-O', '-o', outExe],
+        sandboxDir,
+        90000,
+        outExe,
+        [],
+        30000,
+        undefined,
+        outExe,
+      );
+    }
     if (ext === '.dart') {
       if (content.includes('package:flutter/')) {
         return {
@@ -1613,7 +1738,7 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     }
     return {
       exitCode: 0,
-      stdout: `Saved ${filePath} (${content.length} bytes). Compile & run supports .py, .js, .ts, .tsx, .c, .cpp, .java, .kt, .rb, .dart files.`,
+      stdout: `Saved ${filePath} (${content.length} bytes). Compile & run supports .py, .js, .ts, .tsx, .c, .cpp, .java, .kt, .rb, .go, .dart, .php, .rs files.`,
       stderr: '',
     };
   });

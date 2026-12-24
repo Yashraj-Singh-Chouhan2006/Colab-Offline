@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { FileId, FileRecord } from '@offlinemesh/contracts';
 import { detectLanguage } from '../languages';
+import { FileIcon } from './FileIcon';
 
 export interface EditorTabsProps {
   files: FileRecord[];
@@ -42,13 +43,9 @@ export const EditorTabs: React.FC<EditorTabsProps> = ({
                 onSelectFile(file.fileId);
               }
             }}
-            title={file.path}
+            title={`${file.path} · ${language.label}`}
           >
-            <span
-              className="tab__dot"
-              style={{ background: language.color }}
-              aria-hidden="true"
-            />
+            <FileIcon name={file.path} size={14} />
             <span className="tab__name">{name}</span>
             {onCloseTab && (
               <button

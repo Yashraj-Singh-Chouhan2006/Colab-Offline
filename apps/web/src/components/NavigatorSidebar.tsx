@@ -1,8 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, lazy, useMemo, useState } from 'react';
 import { FileId, FileRecord } from '@offlinemesh/contracts';
 import { FileExplorer, FileExplorerProps } from './FileExplorer';
+import { GitPanel } from './GitPanel';
+import { InstalledExtensionLogos } from './InstalledExtensionsSection';
 
-export type NavigatorTab = 'files' | 'find' | 'symbols' | 'inspector';
+const ExtensionMarketplace = lazy(() =>
+  import('./ExtensionMarketplace').then((module) => ({ default: module.ExtensionMarketplace })),
+);
+
+export type NavigatorTab = 'files' | 'find' | 'symbols' | 'inspector' | 'git' | 'extensions';
 
 export interface WorkspaceSearchMatch {
   fileId: FileId;
@@ -28,6 +34,12 @@ export interface NavigatorSidebarProps extends FileExplorerProps {
   onJumpToLine: (line: number) => void;
   onSearchAllFiles: (query: string) => WorkspaceSearchMatch[];
   onReplaceAllInWorkspace: (query: string, replacement: string) => { filesUpdated: number; replacements: number };
+  onOpenFileByPath: (path: string) => void;
+  onLog: (source: string, message: string) => void;
+  onGitStatusSummary?: (summary: { branch: string | null; changes: number; isRepo: boolean }) => void;
+  onBeforeGitAction?: () => Promise<void> | void;
+  activeThemeId?: string;
+  onThemeChange?: (themeId: string) => void;
 }
 
 export interface CodeSymbol {
@@ -67,6 +79,12 @@ export const NavigatorSidebar: React.FC<NavigatorSidebarProps> = ({
   onJumpToLine,
   onSearchAllFiles,
   onReplaceAllInWorkspace,
+  onOpenFileByPath,
+  onLog,
+  onGitStatusSummary,
+  onBeforeGitAction,
+  activeThemeId,
+  onThemeChange,
   ...explorerProps
 }) => {
   const [findQuery, setFindQuery] = useState('');
@@ -130,6 +148,34 @@ export const NavigatorSidebar: React.FC<NavigatorSidebarProps> = ({
           <button
             type="button"
             role="tab"
+            aria-selected={sidebarOpen && activeTab === 'git'}
+            className={`activity-bar__btn ${sidebarOpen && activeTab === 'git' ? 'is-active' : ''}`}
+            onClick={() => onSelectSidebarTab('git')}
+            title="Source Control (Git)"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+              <circle cx="6" cy="5" r="2.2" />
+              <circle cx="6" cy="19" r="2.2" />
+              <circle cx="18" cy="9" r="2.2" />
+              <path d="M6 7.2v9.6M8.2 7.5c2 0 3.5-.3 5.2-1.2 1.7-.9 2.6-.9 4.6-.7" />
+              <path d="M18 11.2c0 3.4-3.4 4.3-7.5 5.1-1.8.4-3.2 1-4.5 2.3" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sidebarOpen && activeTab === 'extensions'}
+            className={`activity-bar__btn ${sidebarOpen && activeTab === 'extensions' ? 'is-active' : ''}`}
+            onClick={() => onSelectSidebarTab('extensions')}
+            title="Extensions Marketplace"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+              <path d="M4 7h4.2a2 2 0 1 1 4 0H16a2 2 0 0 1 2 2v3.2a2 2 0 1 1 0 3.6V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3.2a2 2 0 1 0 0-3.6V9a2 2 0 0 1 2-2z" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={sidebarOpen && activeTab === 'inspector'}
             className={`activity-bar__btn ${sidebarOpen && activeTab === 'inspector' ? 'is-active' : ''}`}
             onClick={() => onSelectSidebarTab('inspector')}
@@ -143,6 +189,7 @@ export const NavigatorSidebar: React.FC<NavigatorSidebarProps> = ({
         </div>
 
         <div className="activity-bar__bottom">
+          <InstalledExtensionLogos onOpenExtensions={() => onSelectSidebarTab('extensions')} />
           <button
             type="button"
             className={`activity-bar__btn ${typingEffectsEnabled ? 'is-accent' : ''}`}
@@ -174,7 +221,39 @@ export const NavigatorSidebar: React.FC<NavigatorSidebarProps> = ({
         </div>
       </aside>
 
-      {sidebarOpen && activeTab === 'files' && <FileExplorer {...explorerProps} />}
+      {sidebarOpen && activeTab === 'files' && (
+        <FileExplorer
+          {...explorerProps}
+          onOpenExtensions={() => onSelectSidebarTab('extensions')}
+        />
+      )}
+
+      {sidebarOpen && activeTab === 'git' && (
+        <GitPanel
+          onOpenFile={onOpenFileByPath}
+          onLog={onLog}
+          onStatusSummary={onGitStatusSummary}
+          onBeforeAction={onBeforeGitAction}
+        />
+      )}
+
+      {sidebarOpen && activeTab === 'extensions' && (
+        <Suspense
+          fallback={
+            <aside className="explorer navigator-pane extensions-panel" aria-label="Extensions Marketplace">
+              <div className="marketplace-loading" aria-live="polite">
+                Loading marketplace…
+              </div>
+            </aside>
+          }
+        >
+          <ExtensionMarketplace
+            onLog={onLog}
+            activeThemeId={activeThemeId}
+            onThemeChange={onThemeChange}
+          />
+        </Suspense>
+      )}
 
       {sidebarOpen && activeTab === 'find' && (
         <aside className="explorer navigator-pane" aria-label="Find and Replace">

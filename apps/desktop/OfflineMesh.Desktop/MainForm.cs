@@ -12,14 +12,15 @@ namespace OfflineMesh.Desktop
     {
         private const string AppName = "OfflineMesh";
         private const string VirtualHost = "offlinemesh.local";
-        private const string StartUrl = "https://" + VirtualHost + "/index.html";
+        private readonly int _apiPort;
         private readonly string _wwwDir;
         private readonly WebView2 _webView;
         private bool _initialized;
 
-        public MainForm(string wwwDir)
+        public MainForm(string wwwDir, int apiPort = 4000)
         {
             _wwwDir = wwwDir;
+            _apiPort = apiPort;
 
             Text = "OfflineMesh \u2014 Local-First Collaborative Code Editor";
             Width = 1440;
@@ -94,7 +95,9 @@ namespace OfflineMesh.Desktop
                     VirtualHost,
                     _wwwDir,
                     CoreWebView2HostResourceAccessKind.Allow);
-                core.Navigate(StartUrl);
+                core.Navigate(
+                    "https://" + VirtualHost + "/index.html?apiPort=" +
+                    _apiPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
             catch (Exception ex)
             {
@@ -145,7 +148,15 @@ namespace OfflineMesh.Desktop
             e.Handled = true;
             if (IsInternalUri(e.Uri))
             {
-                if (_webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(e.Uri);
+                try
+                {
+                    MainForm next = new MainForm(_wwwDir, _apiPort);
+                    next.Show();
+                }
+                catch
+                {
+                    if (_webView.CoreWebView2 != null) _webView.CoreWebView2.Navigate(e.Uri);
+                }
                 return;
             }
             OpenExternal(e.Uri);

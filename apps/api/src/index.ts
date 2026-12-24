@@ -19,7 +19,7 @@ const databaseUrl = process.env.DATABASE_URL;
 const corsOrigin: boolean | string[] = process.env.CORS_ORIGIN
   ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim())
   : process.env.NODE_ENV === 'production'
-    ? ['http://localhost:5173', 'http://127.0.0.1:5173']
+    ? ['http://localhost:5173', 'http://127.0.0.1:5173', 'https://offlinemesh.local']
     : true;
 
 if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {

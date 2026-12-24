@@ -1,6 +1,8 @@
 import { EditorState, Extension } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { detectLanguage } from '../languages';
+import { getInstalledExtensionSnippets } from '../extensions/marketplace';
+import { getExtensionCompletions } from '../extensions/host';
 
 interface CompletionOption {
   label: string;
@@ -246,9 +248,10 @@ export function createSmartAutocomplete(
   const isEnvFile = normalized.endsWith('.env') || normalized.includes('.env.');
   const lang = detectLanguage(filePath);
 
-  return EditorState.languageData.of(() => [
-    {
-      autocomplete: (context: CompletionContextLike) => {
+  // Important: the completion source function must keep a stable identity across
+  // languageData lookups. Creating a fresh function inside of() makes CodeMirror
+  // treat it as a brand-new source on every update (and restart async queries).
+  const autocompleteSource = async (context: CompletionContextLike) => {
         const word = context.matchBefore(/[A-Za-z_$][A-Za-z0-9_$.]*/);
         const afterTrigger = !word ? context.matchBefore(/[.(]$/) : null;
         if (!word && !afterTrigger && !context.explicit) return null;
@@ -275,6 +278,13 @@ export function createSmartAutocomplete(
         } else if (lang.id === 'python') {
           PYTHON_SNIPPETS.map(makeSnippetOption).forEach(pushUnique);
         }
+        for (const extensionSnippet of getInstalledExtensionSnippets(lang.id)) {
+          pushUnique({
+            ...makeSnippetOption(extensionSnippet),
+            info: `${extensionSnippet.info} — ${extensionSnippet.extensionName}`,
+            boost: 2.5,
+          });
+        }
 
         for (const kw of lang.keywords) {
           pushUnique({ label: kw, type: 'keyword', detail: lang.label, boost: 1 });
@@ -297,12 +307,36 @@ export function createSmartAutocomplete(
           pushUnique(idOpt);
         }
 
+        // Extension host providers (real VS Code extension completion APIs).
+        try {
+          const line = context.state.doc.lineAt(context.pos);
+          const extItems = await getExtensionCompletions({
+            text: context.state.doc.toString(),
+            path: filePath,
+            languageId: lang.id,
+            line: line.number - 1,
+            character: context.pos - line.from,
+          });
+          for (const item of extItems) {
+            pushUnique({
+              label: item.label,
+              type: item.type,
+              detail: item.detail,
+              info: item.documentation ?? item.detail,
+              boost: item.boost ?? 3,
+              apply: item.insertText,
+            });
+          }
+        } catch {
+          // Extension provider failures must never break built-in IntelliSense.
+        }
+
         return {
           from,
           options,
           validFor: /^[A-Za-z0-9_$.]*$/,
         };
-      },
-    },
-  ]);
+      };
+
+  return EditorState.languageData.of(() => [{ autocomplete: autocompleteSource }]);
 }

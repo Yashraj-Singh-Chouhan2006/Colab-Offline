@@ -1,5 +1,5 @@
-import React from 'react';
-import { THEMES } from '../themes';
+import React, { useEffect, useState } from 'react';
+import { THEMES, getExtensionThemes, subscribeThemes } from '../themes';
 
 export interface EditorSettings {
   fontSize: number;
@@ -8,6 +8,7 @@ export interface EditorSettings {
   minimap: boolean;
   typingEffects: boolean;
   autoRecommend: boolean;
+  formatOnSave: boolean;
   groqApiKey: string;
   groqModel: string;
 }
@@ -29,6 +30,8 @@ export const EditorSettingsModal: React.FC<EditorSettingsModalProps> = ({
   onThemeChange,
   onUpdateSettings,
 }) => {
+  const [importedThemes, setImportedThemes] = useState(() => getExtensionThemes());
+  useEffect(() => subscribeThemes(() => setImportedThemes(getExtensionThemes())), []);
   if (!open) return null;
 
   return (
@@ -53,11 +56,29 @@ export const EditorSettingsModal: React.FC<EditorSettingsModalProps> = ({
           <label className="settings-row">
             <span>Color Theme</span>
             <select value={themeId} onChange={(e) => onThemeChange(e.target.value)}>
-              {THEMES.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
+              {importedThemes.length > 0 && (
+                <optgroup label="Imported from extensions">
+                  {importedThemes.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} ({t.extensionName})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Dark themes">
+                {THEMES.filter((t) => t.dark).map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Light themes">
+                {THEMES.filter((t) => !t.dark).map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </label>
 
@@ -116,6 +137,15 @@ export const EditorSettingsModal: React.FC<EditorSettingsModalProps> = ({
               type="checkbox"
               checked={settings.autoRecommend}
               onChange={(e) => onUpdateSettings({ autoRecommend: e.target.checked })}
+            />
+          </label>
+
+          <label className="settings-row">
+            <span>Format on Save (Prettier)</span>
+            <input
+              type="checkbox"
+              checked={settings.formatOnSave}
+              onChange={(e) => onUpdateSettings({ formatOnSave: e.target.checked })}
             />
           </label>
 

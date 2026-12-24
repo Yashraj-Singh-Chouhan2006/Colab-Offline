@@ -12,8 +12,58 @@ ships a real Windows installer built with **Inno Setup 6**.
   (bundles the 2 MB Microsoft bootstrapper in case it is missing).
 - Offline workspaces persist across restarts via IndexedDB under a fixed secure
   origin (`https://offlinemesh.local`).
-- The full IDE runs offline: 7 themes, 10 languages, tabs, explorer with
-  rename/delete, typing presence, LAN/WebRTC pairing and BroadcastChannel sync.
+- The full IDE runs offline: **17 built-in themes** (13 dark + 4 light, plus
+  themes imported from marketplace VSIX files), 11 languages (including Go),
+  tabs, explorer with native Windows File Explorer dialogs for New File / New
+  Folder / Open Folder, typing presence, LAN/WebRTC pairing and BroadcastChannel
+  sync. Fresh installs start with an empty workspace; legacy demo files are
+  removed once on upgrade.
+- **Extensions marketplace + runtime host:** Discover feeds (Featured, Popular,
+  Recently updated, Recommended) + live Open VSX search with category, sort and
+  compatibility filters. Real extension details include publisher, downloads,
+  ratings, changelog (from the VSIX/Open VSX file endpoint), README screenshots,
+  repository, license and dependencies. Actual VSIX download/validation up to
+  200 MB; recursive missing-dependency installation; version cache check on
+  update; an Installed tab with enable/disable, Check updates + Update,
+  uninstall, version info and runtime status; VSIX IndexedDB cache for offline
+  reinstall; local `.vsix` install; Offline Pack fallback. Compatibility and
+  engine/dependency checks are real (VS Code shim targets 1.85.0). A built-in
+  browser extension host (CJS + ESM loader + VS Code API shim) activates
+  extension JS: commands appear in the Command Palette, completion providers feed
+  IntelliSense, document formatters power Format Document,
+  configuration/`workspace.fs` work through the local API, a virtual workspace
+  `fs` (sync + promises) and `child_process` `exec`/`execFile`/`spawn`
+  shell-outs to installed local CLIs are supported, and errors show as a runtime
+  status per extension. Node-only/native language servers and webviews are not
+  available and fail gracefully. Prettier is handled by the bundled engine and
+  reads workspace `.prettierrc*` / `prettier.config.js` and supports Format on
+  Save.
+- **Explorer tree + icons + installed extension logos:** VS Code-style
+  collapsible project tree with nested folders/files, colored file-type icons,
+  native Windows File Explorer dialogs for New File / New Folder / Open Folder,
+  and placeholder rows for large ignored folders (`node_modules`, `dist`,
+  `.venv`, Python venvs). Installed extensions appear with their real logos in a
+  sidebar section and the left Activity Bar rail (including icons extracted from
+  local `.vsix` files). The Colab Offline logo is used for the header mark,
+  favicon, PWA manifest and Windows `.ico`.
+- **Collaboration invites:** QR code for invite links and tunnel URLs, invite
+  revoke (DELETE `/api/v1/collab/invites/:code`), 15-minute TTL and per-IP rate
+  limiting (30 mutating / 240 read requests per minute).
+- **Cross-city collaboration:** built-in internet tunnel (pinned cloudflared
+  **2026.12.2**, SHA-256 `6957105a...530a7264` verified on download and before
+  every run) with public-exposure warning, plus LAN/WebRTC pairing, invite
+  links/QR and a shared relay server option.
+- **Code signing:** `build.ps1` signs `OfflineMesh.exe` and the installer with
+  `signtool` using a local self-signed dev certificate
+  (`.cache/codesign/offlinemesh-dev.pfx`, generated once) by default. For a
+  real trusted build set `OFFLINEMESH_SIGN_PFX` + `OFFLINEMESH_SIGN_PASSWORD`.
+  Note: a self-signed certificate still shows "Unknown publisher" on other
+  machines until trusted or replaced by a trusted Authenticode certificate.
+- **Local API security:** `/health` returns `instanceId` + per-instance
+  `apiToken` only to trusted origins (`https://offlinemesh.local` / localhost
+  dev). Mutating endpoints (terminal exec, workspace writes, git, tunnel
+  start/stop, collab proxy) require `X-OfflineMesh-Token`; the desktop UI only
+  enables disk/terminal features after verifying the backend mode + instanceId.
 - **Real files on disk:** the workspace is mirrored to
   `%USERPROFILE%\OfflineMesh` through the local API:
   - New File, New Folder, Create `.env`, Python environment templates, rename,
@@ -27,7 +77,7 @@ ships a real Windows installer built with **Inno Setup 6**.
   - endpoints: `GET /api/v1/workspace/files`, `POST /api/v1/workspace/file/create`,
     `/file/write`, `/file/rename`, `/file/delete`, `/folder/create`
 - VS Code-style IntelliSense in the editor:
-  - built-in functions/classes with signatures for all 10 languages
+  - built-in functions/classes with signatures for all 11 languages
     (e.g. `print`, `len`, `printf`, `std::sort`, `System.out.println`, `puts`,
     `listOf`, `Scaffold`, `JSON.stringify`…)
   - snippets that expand with the cursor in the right place
@@ -54,8 +104,12 @@ ships a real Windows installer built with **Inno Setup 6**.
   - `POST /api/v1/terminal/exec` supports `"stream": true` (NDJSON events), 120 s
     timeout, and materializes in-browser IDE files into a temp sandbox only when
     a referenced file is not on disk
-  - If something else already owns port 4000, the desktop API quietly steps
-    aside and uses that server instead.
+  - If something else already owns port 4000, the desktop API binds the next
+    free fallback port (4100-4120) and passes it to the UI as `?apiPort=…`; the
+    frontend still verifies `mode === "desktop"` plus `instanceId` from
+    `/health` before enabling disk/terminal features, so a foreign process is
+    never treated as OfflineMesh. New File / New Folder / Open Folder use native
+    Windows File Explorer dialogs owned by the main window.
 - Missing toolchain install commands (run in any terminal):
   `winget install --id BrechtSanders.WinLibs.MCF.UCRT -e` (GCC/G++),
   `winget install --id RubyInstallerTeam.Ruby.3.4 -e` (Ruby), and Kotlin
