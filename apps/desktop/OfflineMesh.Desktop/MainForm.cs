@@ -164,7 +164,8 @@ namespace OfflineMesh.Desktop
 
         private void OnPermissionRequested(object sender, CoreWebView2PermissionRequestedEventArgs e)
         {
-            if (e.PermissionKind == CoreWebView2PermissionKind.ClipboardRead)
+            if (e.PermissionKind == CoreWebView2PermissionKind.ClipboardRead ||
+                e.PermissionKind == CoreWebView2PermissionKind.Microphone)
             {
                 e.State = CoreWebView2PermissionState.Allow;
                 e.Handled = true;

@@ -8,6 +8,7 @@ import {
   ProposalAuthor,
   buildProposalSummary,
 } from './offline-proposals';
+import type { VoicePacket } from './voice-chat';
 
 export type PeerNetworkMode = 'lan' | 'internet';
 export type PeerRole = 'host' | 'guest' | null;
@@ -42,6 +43,8 @@ export interface PeerMeshOptions {
     approved: boolean,
     info: { filePath: string; by: string },
   ) => void;
+  /** Fired for voice-chat audio/state packets from a collaborator. */
+  onVoicePacket?: (from: string, user: WorkspaceUser, packet: VoicePacket) => void;
 }
 
 interface RemoteAwarenessEntry {
@@ -120,6 +123,14 @@ type MeshMessage =
       type: 'ping';
       from: string;
       to?: string;
+    }
+  | {
+      v: 1;
+      type: 'voice';
+      from: string;
+      to?: string;
+      user: WorkspaceUser;
+      voice: VoicePacket;
     }
   | {
       v: 1;
@@ -404,6 +415,11 @@ export class PeerMesh {
     approved: boolean,
     info: { filePath: string; by: string },
   ) => void;
+  private readonly onVoicePacket?: (
+    from: string,
+    user: WorkspaceUser,
+    packet: VoicePacket,
+  ) => void;
 
   constructor(store: WorkspaceStore, options: PeerMeshOptions = {}) {
     this.store = store;
@@ -412,6 +428,18 @@ export class PeerMesh {
     this.onStatus = options.onStatus;
     this.onProposal = options.onProposal;
     this.onProposalResolved = options.onProposalResolved;
+    this.onVoicePacket = options.onVoicePacket;
+  }
+
+  /** Sends a voice-chat audio/state packet to every connected collaborator. */
+  sendVoicePacket(packet: VoicePacket): void {
+    this.postToAll({
+      v: 1,
+      type: 'voice',
+      from: this.localId,
+      user: this.store.user,
+      voice: packet,
+    });
   }
 
   getLocalId(): string {
@@ -1259,6 +1287,10 @@ export class PeerMesh {
     if (message.from === this.localId) return;
     this.lastPeerActivityAt = Date.now();
     if (message.type === 'ping') return;
+    if (message.type === 'voice') {
+      this.onVoicePacket?.(message.from, message.user, message.voice);
+      return;
+    }
 
     if (message.type === 'bye') {
       if (link.peerIds) link.peerIds.delete(message.from);

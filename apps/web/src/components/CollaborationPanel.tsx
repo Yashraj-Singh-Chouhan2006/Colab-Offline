@@ -7,6 +7,7 @@ import {
   isPrivateSignalingBase,
 } from '../collaboration/peer-mesh';
 import { PresencePeer } from '../collaboration/presence';
+import { RemoteVoicePeer } from '../collaboration/voice-chat';
 import { apiFetch, getApiBase } from '../lib/api-client';
 import { QrCode } from './QrCode';
 
@@ -23,6 +24,11 @@ export interface CollaborationPanelProps {
   cloudStatus: CloudCollabStatus;
   onCloudConnect: (config: CloudCollabConfig) => void;
   onCloudDisconnect: () => void;
+  voiceActive: boolean;
+  voiceBusy: boolean;
+  voiceError: string;
+  voicePeers: RemoteVoicePeer[];
+  onToggleVoice: () => void;
 }
 
 type PairingRole = 'host' | 'guest';
@@ -79,6 +85,11 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
   cloudStatus,
   onCloudConnect,
   onCloudDisconnect,
+  voiceActive,
+  voiceBusy,
+  voiceError,
+  voicePeers,
+  onToggleVoice,
 }) => {
   const [tab, setTab] = useState<'p2p' | 'cloud'>('p2p');
   const [role, setRole] = useState<PairingRole>('host');
@@ -658,31 +669,121 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
             </span>
             <span className="presence-online" title="Online" />
           </li>
-          {peers.map((peer) => (
-            <li key={peer.id} className="presence-row">
-              <span
-                className="presence-avatar"
-                style={{ background: peer.color }}
-                aria-hidden="true"
-              >
-                {peer.name.slice(0, 1).toUpperCase()}
-              </span>
-              <span className="presence-meta">
-                <strong>{peer.name}</strong>
-                <small>
-                  {peer.typing ? (
-                    <span className="inline-typing">
-                      typing<span className="typing-dots"><i /><i /><i /></span>
-                    </span>
-                  ) : (
-                    'connected'
-                  )}
-                </small>
-              </span>
-              <span className="presence-online" title="Online" />
-            </li>
-          ))}
+          {peers.map((peer) => {
+            const voice = voicePeers.find((v) => v.id === peer.id);
+            return (
+              <li key={peer.id} className="presence-row">
+                <span
+                  className="presence-avatar"
+                  style={{ background: peer.color }}
+                  aria-hidden="true"
+                >
+                  {peer.name.slice(0, 1).toUpperCase()}
+                </span>
+                <span className="presence-meta">
+                  <strong>{peer.name}</strong>
+                  <small>
+                    {voice?.speaking ? (
+                      <span className="inline-typing">
+                        speaking<span className="typing-dots"><i /><i /><i /></span>
+                      </span>
+                    ) : peer.typing ? (
+                      <span className="inline-typing">
+                        typing<span className="typing-dots"><i /><i /><i /></span>
+                      </span>
+                    ) : voice?.active ? (
+                      'mic on'
+                    ) : (
+                      'connected'
+                    )}
+                  </small>
+                </span>
+                {voice?.active && (
+                  <span
+                    className={`presence-mic ${voice.speaking ? 'is-speaking' : ''}`}
+                    title={voice.speaking ? `${peer.name} is speaking` : `${peer.name} has mic on`}
+                    aria-label={voice.speaking ? 'Speaking' : 'Microphone on'}
+                  >
+                    🎙
+                  </span>
+                )}
+                <span className="presence-online" title="Online" />
+              </li>
+            );
+          })}
         </ul>
+      </section>
+
+      <section className="collab-section collab-voice">
+        <div className="collab-section__title">
+          <span>Voice chat</span>
+          <span className={`collab-badge ${voiceActive ? 'collab-badge--live' : ''}`}>
+            {voiceActive ? 'MIC LIVE' : 'OFF'}
+          </span>
+        </div>
+        <button
+          type="button"
+          className={`voice-mic-btn ${voiceActive ? 'is-live' : ''}`}
+          onClick={onToggleVoice}
+          disabled={voiceBusy}
+          aria-pressed={voiceActive}
+        >
+          <span className="voice-mic-btn__icon" aria-hidden="true">
+            {voiceActive ? '🎙' : '🎤'}
+          </span>
+          <span className="voice-mic-btn__text">
+            <strong>
+              {voiceBusy
+                ? 'Starting microphone…'
+                : voiceActive
+                  ? 'Stop microphone'
+                  : 'Start microphone'}
+            </strong>
+            <small>
+              {voiceActive
+                ? 'You are live — collaborators can hear you'
+                : 'Talk live with everyone in this room'}
+            </small>
+          </span>
+          {voiceActive && <span className="voice-live-dot" aria-hidden="true" />}
+        </button>
+        {voiceError && (
+          <p className="collab-hint voice-error" role="alert">
+            {voiceError}
+          </p>
+        )}
+        {voicePeers.length > 0 && (
+          <ul className="voice-peer-list" aria-label="Collaborator microphones">
+            {voicePeers.map((peer) => (
+              <li
+                key={peer.id}
+                className={`voice-peer ${peer.speaking ? 'is-speaking' : ''} ${
+                  peer.active ? 'is-active' : ''
+                }`}
+              >
+                <span
+                  className="presence-avatar presence-avatar--sm"
+                  style={{ background: peer.color }}
+                  aria-hidden="true"
+                >
+                  {peer.name.slice(0, 1).toUpperCase()}
+                </span>
+                <span className="voice-peer__name">{peer.name}</span>
+                <span
+                  className="voice-peer__bars"
+                  title={peer.speaking ? 'Speaking' : peer.active ? 'Mic on' : 'Mic off'}
+                  aria-label={peer.speaking ? 'Speaking' : peer.active ? 'Mic on' : 'Mic off'}
+                >
+                  <i /><i /><i />
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="collab-hint collab-hint--soft">
+          Mic audio travels over the same peer/relay connection as collaboration. Everyone who
+          wants to talk should press Start microphone — headphones reduce echo.
+        </p>
       </section>
 
       {tab === 'p2p' ? (

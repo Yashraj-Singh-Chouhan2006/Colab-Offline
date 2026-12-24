@@ -69,6 +69,7 @@ import { formatWithPrettier } from './extensions/prettier';
 import { apiFetch, getApiBase, guestApiFetch, isRemoteGuestBrowser } from './lib/api-client';
 import { ProposalCapsule, ProposalCapsuleItem } from './components/ProposalCapsule';
 import { ChangeProposal } from './collaboration/offline-proposals';
+import { RemoteVoicePeer, VoiceChat } from './collaboration/voice-chat';
 import { isPyodideLoaded, runPythonFileInBrowser, runPythonTerminalCommand } from './runtime/pyodide-runner';
 import { runBrowserShellCommand } from './runtime/browser-shell';
 import {
@@ -211,6 +212,11 @@ export const App: React.FC = () => {
     pending: ChangeProposal[];
     resolved: ProposalCapsuleItem[];
   }>({ pending: [], resolved: [] });
+  const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voiceError, setVoiceError] = useState('');
+  const [voicePeers, setVoicePeers] = useState<RemoteVoicePeer[]>([]);
+  const voiceRef = useRef<VoiceChat | null>(null);
   const [peerStatus, setPeerStatus] = useState<PeerMeshStatus>(INITIAL_PEER_STATUS);
   const [presence, setPresence] = useState<PresencePeer[]>([]);
   const [cloudStatus, setCloudStatus] = useState<CloudCollabStatus>(INITIAL_CLOUD_STATUS);
@@ -451,8 +457,12 @@ export const App: React.FC = () => {
   }, [activeFileId]);
 
   useEffect(() => {
+    let voice: VoiceChat | null = null;
     const peerMesh = new PeerMesh(workspaceStore, {
       onStatus: setPeerStatus,
+      onVoicePacket: (from, user, packet) => {
+        voice?.handleRemotePacket(from, user, packet);
+      },
       onProposal: (proposal) => {
         setProposalState((prev) => {
           const exists = prev.pending.some((p) => p.id === proposal.id);
@@ -487,6 +497,12 @@ export const App: React.FC = () => {
         );
       },
     });
+    voice = new VoiceChat({
+      sendPacket: (packet) => peerMesh.sendVoicePacket(packet),
+      onLocalChange: (active) => setVoiceActive(active),
+      onRemotePeersChange: (peers) => setVoicePeers(peers),
+    });
+    voiceRef.current = voice;
     peerMesh.start();
     setMesh(peerMesh);
 
@@ -494,6 +510,11 @@ export const App: React.FC = () => {
     cloudRef.current = cloud;
 
     return () => {
+      voiceRef.current = null;
+      voice?.dispose();
+      setVoiceActive(false);
+      setVoiceBusy(false);
+      setVoicePeers([]);
       cloud.disconnect();
       cloudRef.current = null;
       peerMesh.dispose();
@@ -502,6 +523,28 @@ export const App: React.FC = () => {
       setCloudStatus(INITIAL_CLOUD_STATUS);
     };
   }, []);
+
+  const handleToggleVoice = useCallback(async (): Promise<void> => {
+    const voice = voiceRef.current;
+    if (!voice) return;
+    setVoiceError('');
+    if (voice.isActive()) {
+      voice.stop();
+      appendLog('Voice', 'Microphone turned off.');
+      return;
+    }
+    setVoiceBusy(true);
+    try {
+      await voice.start();
+      appendLog('Voice', 'Microphone is live — collaborators can hear you.');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setVoiceError(message);
+      appendLog('Voice', `Could not start microphone: ${message}`);
+    } finally {
+      setVoiceBusy(false);
+    }
+  }, [appendLog]);
 
   useEffect(() => {
     if (previousFileRef.current === activeFileId) return;
@@ -2805,6 +2848,11 @@ export const App: React.FC = () => {
           cloudStatus={cloudStatus}
           onCloudConnect={handleCloudConnect}
           onCloudDisconnect={handleCloudDisconnect}
+          voiceActive={voiceActive}
+          voiceBusy={voiceBusy}
+          voiceError={voiceError}
+          voicePeers={voicePeers}
+          onToggleVoice={() => void handleToggleVoice()}
         />
 
         <AgentPanel
