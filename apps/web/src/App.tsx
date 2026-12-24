@@ -45,17 +45,6 @@ import {
   CloudCollabStatus,
 } from './collaboration/cloud-collab';
 import { PeerMesh, PeerMeshStatus, PeerVoiceState } from './collaboration/peer-mesh';
-
-const RemoteAudioPlayer: React.FC<{ stream: MediaStream }> = ({ stream }) => {
-  const ref = useRef<HTMLAudioElement | null>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.srcObject = stream;
-    void el.play().catch(() => undefined);
-  }, [stream]);
-  return <audio ref={ref} autoPlay playsInline style={{ display: 'none' }} />;
-};
 import { PresencePeer } from './collaboration/presence';
 import { detectLanguage } from './languages';
 import {
@@ -175,7 +164,7 @@ export const App: React.FC = () => {
   const [agentOpen, setAgentOpen] = useState<boolean>(false);
   const [voiceState, setVoiceState] = useState<PeerVoiceState>({
     micEnabled: false,
-    remoteStreams: [],
+    remoteActive: false,
   });
   const [mesh, setMesh] = useState<PeerMesh | null>(null);
   const [peerStatus, setPeerStatus] = useState<PeerMeshStatus>(INITIAL_PEER_STATUS);
@@ -378,10 +367,18 @@ export const App: React.FC = () => {
     peerMesh.start();
     setMesh(peerMesh);
 
+    const unlockAudio = (): void => {
+      peerMesh.unlockAudioPlayback();
+    };
+    window.addEventListener('pointerdown', unlockAudio, { passive: true });
+    window.addEventListener('keydown', unlockAudio, { passive: true });
+
     const cloud = new CloudCollab(setCloudStatus);
     cloudRef.current = cloud;
 
     return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      window.removeEventListener('keydown', unlockAudio);
       cloud.disconnect();
       cloudRef.current = null;
       peerMesh.dispose();
@@ -1458,13 +1455,10 @@ export const App: React.FC = () => {
               {voiceState.micEnabled ? '🎙️' : '🔇'}
             </span>
             {voiceState.micEnabled ? 'Mic On' : 'Mic Off'}
-            {voiceState.remoteStreams.length > 0 && (
-              <span className="collab-trigger__live" title="Peer voice active" />
+            {voiceState.remoteActive && (
+              <span className="collab-trigger__live" title="Teammate speaking" />
             )}
           </button>
-          {voiceState.remoteStreams.map((stream) => (
-            <RemoteAudioPlayer key={stream.id} stream={stream} />
-          ))}
           <button
             type="button"
             className={`collab-trigger ${agentOpen ? 'is-active' : ''}`}

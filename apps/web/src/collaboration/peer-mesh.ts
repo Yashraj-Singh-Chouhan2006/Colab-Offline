@@ -35,7 +35,7 @@ export interface PeerDivergenceEvent {
 
 export interface PeerVoiceState {
   micEnabled: boolean;
-  remoteStreams: MediaStream[];
+  remoteActive: boolean;
   error?: string;
 }
 
@@ -99,17 +99,11 @@ type MeshMessage =
     }
   | {
       v: 1;
-      type: 'rtc-offer' | 'rtc-answer';
+      type: 'voice-pcm';
       from: string;
       to?: string;
-      sdp: RTCSessionDescriptionInit;
-    }
-  | {
-      v: 1;
-      type: 'rtc-ice';
-      from: string;
-      to?: string;
-      candidate: RTCIceCandidateInit;
+      sampleRate: number;
+      pcm: string;
     };
 
 interface SignalingPayload {
@@ -285,7 +279,12 @@ export class PeerMesh {
   private readonly onVoiceChange?: (voice: PeerVoiceState) => void;
   private localAudioStream: MediaStream | null = null;
   private micEnabled = false;
-  private readonly remoteAudioStreams = new Map<string, MediaStream>();
+  private captureAudioCtx: AudioContext | null = null;
+  private captureProcessor: ScriptProcessorNode | null = null;
+  private playbackAudioCtx: AudioContext | null = null;
+  private readonly peerPlayCursors = new Map<string, number>();
+  private remoteVoiceTimer: ReturnType<typeof setTimeout> | null = null;
+  private remoteVoiceActive = false;
 
   constructor(store: WorkspaceStore, options: PeerMeshOptions = {}) {
     this.store = store;
@@ -362,6 +361,23 @@ export class PeerMesh {
   async createHostInvite(): Promise<string> {
     this.role = 'host';
     this.closePendingHost();
+    if (this.captureProcessor) {
+      this.captureProcessor.disconnect();
+      this.captureProcessor.onaudioprocess = null;
+      this.captureProcessor = null;
+    }
+    if (this.captureAudioCtx) {
+      void this.captureAudioCtx.close().catch(() => undefined);
+      this.captureAudioCtx = null;
+    }
+    if (this.playbackAudioCtx) {
+      void this.playbackAudioCtx.close().catch(() => undefined);
+      this.playbackAudioCtx = null;
+    }
+    if (this.remoteVoiceTimer) {
+      clearTimeout(this.remoteVoiceTimer);
+      this.remoteVoiceTimer = null;
+    }
     if (this.localAudioStream) {
       for (const track of this.localAudioStream.getTracks()) {
         track.stop();
@@ -369,7 +385,8 @@ export class PeerMesh {
       this.localAudioStream = null;
     }
     this.micEnabled = false;
-    this.remoteAudioStreams.clear();
+    this.remoteVoiceActive = false;
+    this.peerPlayCursors.clear();
     this.setState('waiting', 'Waiting for a guest answer');
 
     const pc = this.createPeerConnection('host');
@@ -523,7 +540,19 @@ export class PeerMesh {
     this.setState('connecting', 'Negotiating the peer connection');
   }
 
+  public unlockAudioPlayback(): void {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!this.playbackAudioCtx) {
+      this.playbackAudioCtx = new AudioCtx();
+    }
+    if (this.playbackAudioCtx.state === 'suspended') {
+      void this.playbackAudioCtx.resume().catch(() => undefined);
+    }
+  }
+
   public async toggleMic(): Promise<boolean> {
+    this.unlockAudioPlayback();
     if (this.micEnabled) {
       this.micEnabled = false;
       if (this.localAudioStream) {
@@ -553,12 +582,57 @@ export class PeerMesh {
       for (const track of this.localAudioStream.getAudioTracks()) {
         track.enabled = true;
       }
-      this.micEnabled = true;
 
-      for (const [connId, pc] of this.peerConnections) {
-        await this.attachLocalAudioToConnection(pc, connId, true);
+      if (!this.captureAudioCtx) {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) {
+          throw new Error('Web Audio API unavailable in this browser');
+        }
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+        const source = ctx.createMediaStreamSource(this.localAudioStream);
+        const processor = ctx.createScriptProcessor(2048, 1, 1);
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+
+        const targetRate = 16000;
+        processor.onaudioprocess = (event) => {
+          if (!this.micEnabled || !this.started) return;
+          const input = event.inputBuffer.getChannelData(0);
+          const inputRate = ctx.sampleRate;
+          const ratio = inputRate / targetRate;
+          const outLen = Math.max(1, Math.floor(input.length / ratio));
+          const pcm16 = new Int16Array(outLen);
+          let sumSq = 0;
+          for (let i = 0; i < outLen; i += 1) {
+            const sample = input[Math.min(input.length - 1, Math.floor(i * ratio))];
+            sumSq += sample * sample;
+            const clamped = Math.max(-1, Math.min(1, sample));
+            pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+          }
+          const rms = Math.sqrt(sumSq / outLen);
+          if (rms < 0.003) return;
+          this.postToAll({
+            v: 1,
+            type: 'voice-pcm',
+            from: this.localId,
+            sampleRate: targetRate,
+            pcm: bytesToBase64(new Uint8Array(pcm16.buffer)),
+          });
+        };
+
+        source.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        this.captureAudioCtx = ctx;
+        this.captureProcessor = processor;
+      } else if (this.captureAudioCtx.state === 'suspended') {
+        await this.captureAudioCtx.resume();
       }
 
+      this.micEnabled = true;
       this.emitVoice();
       return true;
     } catch (err) {
@@ -572,40 +646,45 @@ export class PeerMesh {
   private emitVoice(error?: string): void {
     this.onVoiceChange?.({
       micEnabled: this.micEnabled,
-      remoteStreams: [...this.remoteAudioStreams.values()],
+      remoteActive: this.remoteVoiceActive,
       error,
     });
   }
 
-  private async attachLocalAudioToConnection(
-    pc: RTCPeerConnection,
-    _connId: string,
-    renegotiate: boolean,
-  ): Promise<void> {
-    if (!this.localAudioStream) return;
-    const existingSenders = pc.getSenders();
-    let added = false;
-    for (const track of this.localAudioStream.getAudioTracks()) {
-      const alreadyAttached = existingSenders.some((s) => s.track?.id === track.id);
-      if (!alreadyAttached) {
-        pc.addTrack(track, this.localAudioStream);
-        added = true;
-      }
+  private playRemotePcm(fromPeerId: string, sampleRate: number, b64: string): void {
+    this.unlockAudioPlayback();
+    const ctx = this.playbackAudioCtx;
+    if (!ctx || ctx.state === 'suspended') return;
+
+    const bytes = base64ToBytes(b64);
+    const pcm16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+    if (pcm16.length === 0) return;
+
+    const buffer = ctx.createBuffer(1, pcm16.length, sampleRate);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < pcm16.length; i += 1) {
+      channel[i] = pcm16[i] / 0x8000;
     }
-    if (added && renegotiate && pc.signalingState === 'stable') {
-      try {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        this.postToAll({
-          v: 1,
-          type: 'rtc-offer',
-          from: this.localId,
-          sdp: offer,
-        });
-      } catch {
-        // Ignore transient renegotiation errors.
-      }
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    const prev = this.peerPlayCursors.get(fromPeerId) ?? now;
+    const startAt = prev < now ? now + 0.02 : prev;
+    source.start(startAt);
+    this.peerPlayCursors.set(fromPeerId, startAt + buffer.duration);
+
+    if (!this.remoteVoiceActive) {
+      this.remoteVoiceActive = true;
+      this.emitVoice();
     }
+    if (this.remoteVoiceTimer) clearTimeout(this.remoteVoiceTimer);
+    this.remoteVoiceTimer = setTimeout(() => {
+      this.remoteVoiceActive = false;
+      this.emitVoice();
+    }, 600);
   }
 
   dispose(): void {
@@ -628,6 +707,23 @@ export class PeerMesh {
     this.remotePeers.clear();
 
     this.closePendingHost();
+    if (this.captureProcessor) {
+      this.captureProcessor.disconnect();
+      this.captureProcessor.onaudioprocess = null;
+      this.captureProcessor = null;
+    }
+    if (this.captureAudioCtx) {
+      void this.captureAudioCtx.close().catch(() => undefined);
+      this.captureAudioCtx = null;
+    }
+    if (this.playbackAudioCtx) {
+      void this.playbackAudioCtx.close().catch(() => undefined);
+      this.playbackAudioCtx = null;
+    }
+    if (this.remoteVoiceTimer) {
+      clearTimeout(this.remoteVoiceTimer);
+      this.remoteVoiceTimer = null;
+    }
     if (this.localAudioStream) {
       for (const track of this.localAudioStream.getTracks()) {
         track.stop();
@@ -635,7 +731,8 @@ export class PeerMesh {
       this.localAudioStream = null;
     }
     this.micEnabled = false;
-    this.remoteAudioStreams.clear();
+    this.remoteVoiceActive = false;
+    this.peerPlayCursors.clear();
     for (const timer of this.relayTimers.values()) {
       clearTimeout(timer);
     }
@@ -883,25 +980,6 @@ export class PeerMesh {
     if (connectionId) {
       this.peerConnections.set(connectionId, pc);
     }
-    if (this.localAudioStream) {
-      void this.attachLocalAudioToConnection(pc, connectionId ?? '', false);
-    }
-    pc.ontrack = (event) => {
-      const key = connectionId ?? this.findConnectionId(pc) ?? crypto.randomUUID();
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
-      this.remoteAudioStreams.set(key, stream);
-      this.emitVoice();
-    };
-    pc.onicecandidate = (event) => {
-      if (event.candidate && pc.remoteDescription) {
-        this.postToAll({
-          v: 1,
-          type: 'rtc-ice',
-          from: this.localId,
-          candidate: event.candidate.toJSON(),
-        });
-      }
-    };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         this.removeConnection(pc);
@@ -989,49 +1067,8 @@ export class PeerMesh {
       return;
     }
 
-    if (message.type === 'rtc-offer') {
-      const pc = [...this.peerConnections.values()].find(
-        (c) => c.connectionState === 'connected' || c.signalingState === 'stable',
-      );
-      if (pc) {
-        void (async () => {
-          try {
-            await pc.setRemoteDescription(new RTCSessionDescription(message.sdp));
-            if (this.localAudioStream) {
-              await this.attachLocalAudioToConnection(pc, '', false);
-            }
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            link.send({
-              v: 1,
-              type: 'rtc-answer',
-              from: this.localId,
-              to: message.from,
-              sdp: answer,
-            });
-          } catch {
-            // Ignore renegotiation race.
-          }
-        })();
-      }
-      return;
-    }
-
-    if (message.type === 'rtc-answer') {
-      const pc = [...this.peerConnections.values()].find(
-        (c) => c.signalingState === 'have-local-offer',
-      );
-      if (pc) {
-        void pc.setRemoteDescription(new RTCSessionDescription(message.sdp)).catch(() => undefined);
-      }
-      return;
-    }
-
-    if (message.type === 'rtc-ice') {
-      const pc = [...this.peerConnections.values()].find((c) => Boolean(c.remoteDescription));
-      if (pc) {
-        void pc.addIceCandidate(new RTCIceCandidate(message.candidate)).catch(() => undefined);
-      }
+    if (message.type === 'voice-pcm') {
+      this.playRemotePcm(message.from, message.sampleRate, message.pcm);
       return;
     }
 
@@ -1276,9 +1313,6 @@ export class PeerMesh {
     for (const [id, candidate] of this.peerConnections) {
       if (candidate === pc) {
         this.peerConnections.delete(id);
-        if (this.remoteAudioStreams.delete(id)) {
-          this.emitVoice();
-        }
         break;
       }
     }
