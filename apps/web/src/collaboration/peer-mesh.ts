@@ -222,6 +222,8 @@ export class PeerMesh {
   private readonly dataChannels = new Map<string, RTCDataChannel>();
   private readonly relaySockets = new Map<string, WebSocket>();
   private readonly relayTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private activeRelayCode: string | null = null;
+  private relayReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   private broadcastChannel: BroadcastChannel | null = null;
   private pendingHostPc: RTCPeerConnection | null = null;
@@ -299,6 +301,7 @@ export class PeerMesh {
     }
 
     window.addEventListener('beforeunload', this.handleBeforeUnload);
+    window.addEventListener('online', this.handleWindowOnline);
     this.emitPresence();
   }
 
@@ -466,6 +469,12 @@ export class PeerMesh {
     if (!this.started) return;
     this.started = false;
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
+    window.removeEventListener('online', this.handleWindowOnline);
+    this.activeRelayCode = null;
+    if (this.relayReconnectTimer) {
+      clearTimeout(this.relayReconnectTimer);
+      this.relayReconnectTimer = null;
+    }
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
 
@@ -625,10 +634,25 @@ export class PeerMesh {
     this.relayTimers.set(code, timer);
   }
 
+  private readonly handleWindowOnline = (): void => {
+    if (this.started && this.activeRelayCode && !this.relaySockets.has(this.activeRelayCode)) {
+      this.connectRelayLink(this.activeRelayCode);
+    }
+  };
+
   private connectRelayLink(code: string): void {
+    this.activeRelayCode = code;
     if (this.relaySockets.has(code) || typeof WebSocket === 'undefined') return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/api/v1/collab/relay/${code}`;
+    const envApiUrl = (import.meta as { env?: Record<string, string> }).env?.VITE_API_URL?.trim();
+    let wsUrl: string;
+    if (envApiUrl) {
+      wsUrl = `${envApiUrl.replace(/^http/, 'ws').replace(/\/$/, '')}/api/v1/collab/relay/${code}`;
+    } else if (window.location.hostname.endsWith('.vercel.app')) {
+      wsUrl = `wss://colab-offline.onrender.com/api/v1/collab/relay/${code}`;
+    } else {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      wsUrl = `${proto}//${window.location.host}/api/v1/collab/relay/${code}`;
+    }
     const ws = new WebSocket(wsUrl);
     this.relaySockets.set(code, ws);
 
@@ -681,6 +705,14 @@ export class PeerMesh {
       this.links.delete(linkId);
       this.removePeerForLink(link);
       this.emitPresence();
+      if (this.started && this.activeRelayCode === code && !this.relayReconnectTimer) {
+        this.relayReconnectTimer = setTimeout(() => {
+          this.relayReconnectTimer = null;
+          if (this.started && this.activeRelayCode === code) {
+            this.connectRelayLink(code);
+          }
+        }, 1500);
+      }
     };
   }
 
