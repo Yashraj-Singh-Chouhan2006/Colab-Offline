@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: colab-offline-api
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/Dockerfile.api
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: API_PORT
+        value: "4000"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGIN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: colab-offline-db
+          property: connectionString
+
+  - type: web
+    name: colab-offline-sync
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/Dockerfile.sync-server
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SYNC_PORT
+        value: "4001"
+      - key: JWT_SECRET
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: colab-offline-db
+          property: connectionString
+
+databases:
+  - name: colab-offline-db
+    plan: free
