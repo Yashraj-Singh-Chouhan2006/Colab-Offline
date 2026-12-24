@@ -70,6 +70,54 @@ async function ensureHealthChecked(): Promise<void> {
   return healthPromise;
 }
 
+export const GUEST_INVITE_STORAGE_KEY = 'offlinemesh.pendingJoin';
+
+/** Invite code saved when this browser tab joined through a host invite link. */
+export function getGuestInviteCode(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const code = window.sessionStorage.getItem(GUEST_INVITE_STORAGE_KEY)?.trim().toUpperCase();
+    return code && /^[A-Z]{6}$/.test(code) ? code : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when this page is a collaboration guest opened via the host's LAN URL
+ * or public tunnel (not localhost / the bundled desktop virtual host).
+ */
+export function isRemoteGuestBrowser(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'offlinemesh.local') {
+    return false;
+  }
+  return window.location.protocol === 'http:' || window.location.protocol === 'https:';
+}
+
+/**
+ * Calls the host's local API from a guest browser using the host origin that
+ * served this page + the active invite code capability header.
+ * Returns null for non-guest pages or when no invite code is known.
+ */
+export async function guestApiFetch(
+  path: string,
+  options: RequestInit = {},
+): Promise<Response | null> {
+  if (!isRemoteGuestBrowser()) return null;
+  const code = getGuestInviteCode();
+  if (!code) return null;
+  const headers: Record<string, string> = {
+    ...((options.headers as Record<string, string> | undefined) ?? {}),
+    'X-OfflineMesh-Invite': code,
+  };
+  if (options.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  return fetch(`${window.location.origin}${path}`, { ...options, headers });
+}
+
 export function getApiToken(): string | null {
   return apiToken;
 }

@@ -56,6 +56,7 @@ import { EditorSettings, EditorSettingsModal } from './components/EditorSettings
 import {
   CollaborationPanel,
 } from './components/CollaborationPanel';
+import { AgentPanel } from './components/AgentPanel';
 import {
   CloudCollab,
   CloudCollabConfig,
@@ -65,7 +66,11 @@ import { PeerMesh, PeerMeshStatus } from './collaboration/peer-mesh';
 import { PresencePeer } from './collaboration/presence';
 import { detectLanguage } from './languages';
 import { formatWithPrettier } from './extensions/prettier';
-import { apiFetch, getApiBase } from './lib/api-client';
+import { apiFetch, getApiBase, guestApiFetch, isRemoteGuestBrowser } from './lib/api-client';
+import { ProposalCapsule, ProposalCapsuleItem } from './components/ProposalCapsule';
+import { ChangeProposal } from './collaboration/offline-proposals';
+import { isPyodideLoaded, runPythonFileInBrowser, runPythonTerminalCommand } from './runtime/pyodide-runner';
+import { runBrowserShellCommand } from './runtime/browser-shell';
 import {
   executeExtensionCommand,
   getExtensionHostCommands,
@@ -200,7 +205,12 @@ export const App: React.FC = () => {
   const [localPersisted, setLocalPersisted] = useState<boolean>(false);
   const [hasLocalError, setHasLocalError] = useState<boolean>(false);
   const [collabOpen, setCollabOpen] = useState<boolean>(true);
+  const [agentOpen, setAgentOpen] = useState<boolean>(false);
   const [mesh, setMesh] = useState<PeerMesh | null>(null);
+  const [proposalState, setProposalState] = useState<{
+    pending: ChangeProposal[];
+    resolved: ProposalCapsuleItem[];
+  }>({ pending: [], resolved: [] });
   const [peerStatus, setPeerStatus] = useState<PeerMeshStatus>(INITIAL_PEER_STATUS);
   const [presence, setPresence] = useState<PresencePeer[]>([]);
   const [cloudStatus, setCloudStatus] = useState<CloudCollabStatus>(INITIAL_CLOUD_STATUS);
@@ -226,6 +236,18 @@ export const App: React.FC = () => {
   const activeSessionRef = useRef(activeSession);
   activeFileRef.current = activeFile;
   activeSessionRef.current = activeSession;
+
+  const appendLog = useCallback((source: string, message: string): void => {
+    setOutputLogs((prev) => [
+      ...prev.slice(-99),
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toLocaleTimeString(),
+        source,
+        message,
+      },
+    ]);
+  }, []);
 
   useEffect(() => {
     applyTheme(themeId);
@@ -257,6 +279,9 @@ export const App: React.FC = () => {
         event.preventDefault();
         setPaletteInitialQuery('@');
         setPaletteOpen(true);
+      } else if (mod && event.shiftKey && key === 'a') {
+        event.preventDefault();
+        setAgentOpen((open) => !open);
       } else if (mod && event.shiftKey && key === 'f') {
         event.preventDefault();
         setPaletteInitialQuery('%');
@@ -428,6 +453,39 @@ export const App: React.FC = () => {
   useEffect(() => {
     const peerMesh = new PeerMesh(workspaceStore, {
       onStatus: setPeerStatus,
+      onProposal: (proposal) => {
+        setProposalState((prev) => {
+          const exists = prev.pending.some((p) => p.id === proposal.id);
+          const pending = exists
+            ? prev.pending.map((p) => (p.id === proposal.id ? proposal : p))
+            : [...prev.pending, proposal];
+          return { ...prev, pending };
+        });
+      },
+      onProposalResolved: (proposalId, approved, info) => {
+        setProposalState((prev) => {
+          const match = prev.pending.find((p) => p.id === proposalId);
+          const pending = prev.pending.filter((p) => p.id !== proposalId);
+          if (!match) return { ...prev, pending };
+          const resolved: ProposalCapsuleItem = {
+            proposal: match,
+            status: approved ? 'approved' : 'rejected',
+            resolvedBy: info.by,
+            resolvedAt: Date.now(),
+          };
+          return {
+            pending,
+            resolved: [
+              ...prev.resolved.filter((r) => r.proposal.id !== proposalId),
+              resolved,
+            ].slice(-6),
+          };
+        });
+        appendLog(
+          'Review',
+          `${info.by} ${approved ? 'approved' : 'rejected'} offline changes to ${info.filePath}.`,
+        );
+      },
     });
     peerMesh.start();
     setMesh(peerMesh);
@@ -532,16 +590,47 @@ export const App: React.FC = () => {
     serverAcked: cloudStatus.state === 'synced' ? true : undefined,
   });
 
-  const appendLog = useCallback((source: string, message: string): void => {
-    setOutputLogs((prev) => [
-      ...prev.slice(-99),
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: new Date().toLocaleTimeString(),
-        source,
-        message,
-      },
-    ]);
+  const activeProposalItems = useMemo<ProposalCapsuleItem[]>(() => {
+    if (!activeFile) return [];
+    const matches = (p: ChangeProposal): boolean =>
+      p.docName === activeDocumentName || p.filePath === activeFile.path;
+    const pending: ProposalCapsuleItem[] = proposalState.pending
+      .filter(matches)
+      .map((proposal) => ({ proposal, status: 'pending' }));
+    const resolved = proposalState.resolved.filter((item) => matches(item.proposal));
+    return [...pending, ...resolved];
+  }, [activeFile, activeDocumentName, proposalState]);
+
+  const handleApproveProposal = useCallback(
+    (proposalId: string): void => {
+      const proposal = proposalState.pending.find((p) => p.id === proposalId);
+      const ok = mesh?.approveProposal(proposalId) ?? false;
+      if (!ok) {
+        appendLog('Review', 'Could not apply that offline change — the file is not ready yet.');
+        return;
+      }
+      const line = proposal?.summary.insertionLine;
+      if (line) {
+        window.setTimeout(() => editorRef.current?.jumpToLine(line, 1), 120);
+      }
+    },
+    [appendLog, mesh, proposalState.pending],
+  );
+
+  const handleRejectProposal = useCallback(
+    (proposalId: string): void => {
+      if (!(mesh?.rejectProposal(proposalId) ?? false)) {
+        appendLog('Review', 'Could not reject that offline change — it may already be resolved.');
+      }
+    },
+    [appendLog, mesh],
+  );
+
+  const handleDismissProposal = useCallback((proposalId: string): void => {
+    setProposalState((prev) => ({
+      ...prev,
+      resolved: prev.resolved.filter((item) => item.proposal.id !== proposalId),
+    }));
   }, []);
 
   useEffect(() => {
@@ -1268,6 +1357,63 @@ export const App: React.FC = () => {
     [appendLog, files],
   );
 
+  const collectWorkspaceFilesForRun = useCallback((): Array<{ path: string; content: string }> => {
+    return files
+      .filter((f) => f.status !== 'tombstoned')
+      .map((f) => {
+        const session = workspaceStore.getSession(f.fileId);
+        return session ? { path: f.path, content: session.text.toString() } : null;
+      })
+      .filter((x): x is { path: string; content: string } => x !== null);
+  }, [files]);
+
+  const handleAgentApplyFile = useCallback(
+    async (path: string, content: string): Promise<string> => {
+      let normalized: string;
+      try {
+        normalized = normalizeProjectPath(path.trim());
+      } catch (error) {
+        return `Invalid path: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      const existing = workspaceStore
+        .getSnapshot()
+        .files.find((f) => f.status !== 'tombstoned' && f.path === normalized);
+      if (existing) {
+        const session = workspaceStore.getSession(existing.fileId);
+        if (session && session.text.toString() === content) {
+          openFileTab(existing.fileId);
+          return `${normalized} already has this content.`;
+        }
+        workspaceStore.setFileContent(existing.fileId, content);
+        openFileTab(existing.fileId);
+        if (diskEnabledRef.current) {
+          try {
+            await writeDiskFile(normalized, content);
+            dirtyDiskFilesRef.current.delete(existing.fileId);
+          } catch (error) {
+            appendLog(
+              'Agent',
+              `Updated ${normalized} in workspace (disk sync failed: ${
+                error instanceof Error ? error.message : String(error)
+              })`,
+            );
+            return `Updated ${normalized} in workspace (disk sync failed).`;
+          }
+        }
+        appendLog(
+          'Agent',
+          `Applied AI edit to ${normalized} (${content.split('\n').length} lines).`,
+        );
+        return `Applied changes to ${normalized}.`;
+      }
+      const created = await handleCreateFileWithContent(normalized, content);
+      if (!created) return `Could not create ${normalized}.`;
+      appendLog('Agent', `Created ${normalized} from AI edit.`);
+      return `Created ${normalized}.`;
+    },
+    [appendLog, handleCreateFileWithContent, openFileTab],
+  );
+
   const handleRunActiveFile = useCallback(async (): Promise<string> => {
     if (!activeFile || !activeSession) {
       return 'No active file selected.';
@@ -1277,6 +1423,32 @@ export const App: React.FC = () => {
     setPanelTab('output');
     appendLog('Run', `Running ${activeFile.path}…`);
     await flushDirtyDiskFiles();
+
+    // Guest browser opened via invite link: ask the host desktop backend to
+    // compile/run the file so every language (C/C++, Java, Kotlin, Go, …) works.
+    if (isRemoteGuestBrowser()) {
+      try {
+        const guestRes = await guestApiFetch('/api/v1/terminal/run-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: activeFile.path, content: code }),
+        });
+        if (guestRes && guestRes.ok) {
+          const result = (await guestRes.json()) as {
+            exitCode: number;
+            stdout: string;
+            stderr: string;
+          };
+          const out =
+            [result.stdout.trimEnd(), result.stderr.trimEnd()].filter(Boolean).join('\n') ||
+            `(finished with exit code ${result.exitCode})`;
+          appendLog('Run', `${activeFile.path} (host, exit ${result.exitCode}):\n${out}`);
+          return out;
+        }
+      } catch {
+        // Host unavailable; use the in-browser fallbacks below.
+      }
+    }
 
     try {
       const response = await apiFetch('/api/v1/terminal/run-file', {
@@ -1297,12 +1469,35 @@ export const App: React.FC = () => {
         return out;
       }
     } catch {
-      // Fall back to in-browser JS sandbox when API is offline.
+      // Fall back to in-browser runners when API is offline.
+    }
+
+    // Python in the browser via Pyodide (no backend required).
+    if (/\.py$/i.test(activeFile.path)) {
+      appendLog(
+        'Pyodide',
+        isPyodideLoaded()
+          ? 'Running Python in browser via Pyodide…'
+          : 'Loading Python runtime (Pyodide) in browser — first run downloads ~15 MB…',
+      );
+      try {
+        const pyFiles = collectWorkspaceFilesForRun();
+        const result = await runPythonFileInBrowser(activeFile.path, pyFiles, [], '.');
+        const out =
+          [result.stdout.trimEnd(), result.stderr.trimEnd()].filter(Boolean).join('\n') ||
+          `(finished with exit code ${result.exitCode})`;
+        appendLog('Run', `${activeFile.path} (Pyodide, exit ${result.exitCode}):\n${out}`);
+        return out;
+      } catch (err) {
+        const msg = `Python (Pyodide) failed: ${err instanceof Error ? err.message : String(err)}`;
+        appendLog('Run', msg);
+        return msg;
+      }
     }
 
     const isJs = /\.(js|mjs|cjs)$/i.test(activeFile.path);
     if (!isJs) {
-      const msg = `Backend offline; browser fallback only runs .js files (${activeFile.path}).`;
+      const msg = `Backend offline; browser fallback runs .py (Pyodide), .js files and basic shell commands (${activeFile.path}).`;
       appendLog('Run', msg);
       return msg;
     }
@@ -1325,8 +1520,7 @@ export const App: React.FC = () => {
       appendLog('Run', `${activeFile.path} error: ${errMsg}`);
       return `Error: ${errMsg}`;
     }
-  }, [activeFile, activeSession, appendLog, flushDirtyDiskFiles]);
-
+  }, [activeFile, activeSession, appendLog, collectWorkspaceFilesForRun, flushDirtyDiskFiles]);
   const handleTerminalCommand = useCallback(
     async (raw: string, hooks?: TerminalRunHooks): Promise<string> => {
       const parts = raw.trim().split(/\s+/);
@@ -1350,7 +1544,10 @@ export const App: React.FC = () => {
           ].join('\n');
         case 'toolchains': {
           try {
-            const res = await fetch(`${getApiBase()}/api/v1/terminal/toolchains`);
+            const res =
+              (isRemoteGuestBrowser()
+                ? await guestApiFetch('/api/v1/terminal/toolchains')
+                : null) ?? (await fetch(`${getApiBase()}/api/v1/terminal/toolchains`));
             if (!res.ok) {
               return `[API ${res.status}] ${await res.text()}`;
             }
@@ -1411,32 +1608,134 @@ export const App: React.FC = () => {
           setPanelTab('ports');
           return 'Switched to Ports tab.';
         default: {
-          try {
-            // Make sure shell commands see the latest editor edits on disk.
-            await flushDirtyDiskFiles();
+          // Make sure shell commands see the latest editor edits on disk.
+          await flushDirtyDiskFiles();
 
-            // Auto-correct a common Python venv mistake:
-            //   `python -m .venv venv`  ->  `python -m venv .venv`
-            let commandToRun = raw;
-            const trimmedRaw = raw.trim();
-            const venvSwap = /^(python3?(?:\.\d+)?|py)\s+-m\s+(\.[\\/]?\S+|\S*[\\/]\S*)\s+venv\s*$/i.exec(
-              trimmedRaw,
+          // Auto-correct a common Python venv mistake:
+          //   `python -m .venv venv`  ->  `python -m venv .venv`
+          let commandToRun = raw;
+          const trimmedRaw = raw.trim();
+          const venvSwap = /^(python3?(?:\.\d+)?|py)\s+-m\s+(\.[\\/]?\S+|\S*[\\/]\S*)\s+venv\s*$/i.exec(
+            trimmedRaw,
+          );
+          if (venvSwap) {
+            commandToRun = `${venvSwap[1]} -m venv ${venvSwap[2]}`;
+            appendLog(
+              'Terminal',
+              `Auto-corrected "${trimmedRaw}" to "${commandToRun}" (module is "venv", folder comes after).`,
             );
-            if (venvSwap) {
-              commandToRun = `${venvSwap[1]} -m venv ${venvSwap[2]}`;
-              appendLog(
-                'Terminal',
-                `Auto-corrected "${trimmedRaw}" to "${commandToRun}" (module is "venv", folder comes after).`,
+          }
+
+          const ideFiles = files
+            .map((f) => {
+              const s = workspaceStore.getSession(f.fileId);
+              return s ? { path: f.path, content: s.text.toString() } : null;
+            })
+            .filter((x): x is { path: string; content: string } => x !== null);
+
+          const browserCwd = terminalCwd.replace(/^\.\/?/, '').replace(/^\/+|\/+$/g, '');
+
+          const runBrowserFallbacks = async (): Promise<string | null> => {
+            // Python runs fully in the browser via Pyodide (CPython WASM).
+            if (/^\s*(?:&\s*)?(?:[^\s]*[\\/])?(?:python3?|py)(?:\.exe)?(?:\s|$)/i.test(commandToRun)) {
+              try {
+                const pyResult = await runPythonTerminalCommand(commandToRun, ideFiles, browserCwd || '.');
+                if (pyResult) {
+                  if (!isPyodideLoaded()) {
+                    appendLog('Pyodide', 'Python runtime loaded in browser via Pyodide.');
+                  }
+                  const combined = [pyResult.stdout.trimEnd(), pyResult.stderr.trimEnd()]
+                    .filter(Boolean)
+                    .join('\n');
+                  appendLog('Terminal', `$ ${raw} (Pyodide, exit ${pyResult.exitCode})`);
+                  return combined || (pyResult.exitCode === 0 ? '' : `(exit ${pyResult.exitCode})`);
+                }
+              } catch (err) {
+                return `Pyodide error: ${err instanceof Error ? err.message : String(err)}`;
+              }
+            }
+            const shellResult = await runBrowserShellCommand(commandToRun, {
+              files: ideFiles,
+              cwd: browserCwd,
+              writeFile: async (filePath, content, append) => {
+                const existing = workspaceStore.getSnapshot().files.find((f) => f.path === filePath);
+                if (existing) {
+                  const session = workspaceStore.getSession(existing.fileId);
+                  const next = append ? `${session?.text.toString() ?? ''}${content}` : content;
+                  workspaceStore.setFileContent(existing.fileId, next);
+                } else {
+                  await handleCreateFileWithContent(filePath, content);
+                }
+              },
+              deleteFile: async (filePath) => {
+                const existing = workspaceStore.getSnapshot().files.find((f) => f.path === filePath);
+                if (!existing) return;
+                workspaceStore.deleteFile(existing.fileId);
+                if (diskEnabledRef.current) {
+                  try { await deleteDiskPath(filePath); } catch { /* best-effort */ }
+                }
+              },
+              renameFile: async (oldPath, newPath) => {
+                const existing = workspaceStore.getSnapshot().files.find((f) => f.path === oldPath);
+                if (!existing) return;
+                workspaceStore.renameFile(existing.fileId, newPath);
+                if (diskEnabledRef.current) {
+                  try { await renameDiskPath(oldPath, newPath); } catch { /* best-effort */ }
+                }
+              },
+            });
+            if (shellResult.handled) {
+              if (shellResult.newCwd !== undefined) {
+                setTerminalCwd(shellResult.newCwd || '.');
+              }
+              appendLog('Terminal', `$ ${raw} (browser, exit ${shellResult.exitCode ?? 0})`);
+              return (
+                shellResult.output ||
+                (shellResult.exitCode && shellResult.exitCode !== 0 ? `(exit ${shellResult.exitCode})` : '')
               );
             }
+            return null;
+          };
 
-            const ideFiles = files
-              .map((f) => {
-                const s = workspaceStore.getSession(f.fileId);
-                return s ? { path: f.path, content: s.text.toString() } : null;
-              })
-              .filter((x): x is { path: string; content: string } => x !== null);
+          // Guest browser (opened via invite link): execute on the host desktop
+          // machine so every installed language/runtime works from the link.
+          if (isRemoteGuestBrowser()) {
+            try {
+              const guestRes = await guestApiFetch('/api/v1/terminal/exec', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  command: commandToRun,
+                  cwd: terminalCwd,
+                  ideFiles,
+                  stream: false,
+                }),
+                signal: hooks?.signal,
+              });
+              if (guestRes && guestRes.ok) {
+                const result = (await guestRes.json()) as {
+                  exitCode: number;
+                  stdout: string;
+                  stderr: string;
+                  relativeCwd?: string;
+                };
+                if (result.relativeCwd) setTerminalCwd(result.relativeCwd);
+                const combined = [result.stdout.trimEnd(), result.stderr.trimEnd()]
+                  .filter(Boolean)
+                  .join('\n');
+                appendLog('Terminal', `$ ${raw} (host, exit ${result.exitCode})`);
+                return combined || (result.exitCode === 0 ? '' : `(exit ${result.exitCode})`);
+              }
+            } catch (err) {
+              if (err instanceof DOMException && err.name === 'AbortError') {
+                appendLog('Terminal', `$ ${raw} (stopped)`);
+                throw err;
+              }
+              // Host terminal unavailable; fall through to browser runners.
+            }
+          }
 
+          try {
             const useStream = Boolean(hooks?.onOutput);
             const response = await apiFetch('/api/v1/terminal/exec', {
               method: 'POST',
@@ -1451,6 +1750,8 @@ export const App: React.FC = () => {
             });
             if (!response.ok) {
               const errText = await response.text();
+              const fallback = await runBrowserFallbacks();
+              if (fallback !== null) return fallback;
               return `[API ${response.status}] ${errText}`;
             }
 
@@ -1523,6 +1824,15 @@ export const App: React.FC = () => {
             if (err instanceof DOMException && err.name === 'AbortError') {
               appendLog('Terminal', `$ ${raw} (stopped)`);
               throw err;
+            }
+            const fallback = await runBrowserFallbacks();
+            if (fallback !== null) return fallback;
+            if (isRemoteGuestBrowser()) {
+              return [
+                'Host terminal is not reachable right now.',
+                'Browser fallback supports: python (Pyodide), node/JavaScript, and basic shell commands (ls, cd, pwd, cat, echo, touch, rm, cp, mv, mkdir).',
+                'For C/C++, Java, Kotlin, Ruby, Go or Dart, keep the host OfflineMesh app online and reconnect with a fresh invite link.',
+              ].join('\n');
             }
             return `Could not reach backend terminal at ${getApiBase()} (${err instanceof Error ? err.message : String(err)}).`;
           }
@@ -1723,6 +2033,13 @@ export const App: React.FC = () => {
         },
       },
       {
+        id: 'view-agent',
+        category: 'View',
+        label: agentOpen ? 'Hide AI Agent Panel' : 'Show AI Agent Panel',
+        shortcut: 'Ctrl+Shift+A',
+        run: () => setAgentOpen((prev) => !prev),
+      },
+      {
         id: 'view-ports',
         category: 'View',
         label: 'Show Forwarded Ports',
@@ -1914,6 +2231,7 @@ export const App: React.FC = () => {
     hostRevision,
     activeDocumentName,
     collabOpen,
+    agentOpen,
     files,
     handleCloudConnect,
     handleCloudDisconnect,
@@ -2090,7 +2408,14 @@ export const App: React.FC = () => {
           { id: 'v-debug', label: 'Debug Console', onSelect: () => { setPanelTab('debug'); setPanelOpen(true); } },
           { id: 'v-terminal', label: 'Terminal', shortcut: 'Ctrl+`', onSelect: () => { setPanelTab('terminal'); setPanelOpen((p) => (panelTab === 'terminal' ? !p : true)); } },
           { id: 'v-ports', label: 'Ports', onSelect: () => { setPanelTab('ports'); setPanelOpen(true); } },
-          { id: 'v-collab', label: collabOpen ? 'Hide Collaborate Panel' : 'Show Collaborate Panel', divider: true, onSelect: () => setCollabOpen((p) => !p) },
+          {
+        id: 'view-agent',
+        label: agentOpen ? 'Hide AI Agent Panel' : 'Show AI Agent Panel',
+        shortcut: 'Ctrl+Shift+A',
+        divider: true,
+        onSelect: () => setAgentOpen((p) => !p),
+      },
+      { id: 'v-collab', label: collabOpen ? 'Hide Collaborate Panel' : 'Show Collaborate Panel', divider: true, onSelect: () => setCollabOpen((p) => !p) },
         ],
       },
       {
@@ -2210,6 +2535,7 @@ export const App: React.FC = () => {
       activeFileId,
       activeLanguage,
       activeSession,
+      agentOpen,
       appendLog,
       closeFileTab,
       collabOpen,
@@ -2261,6 +2587,16 @@ export const App: React.FC = () => {
           <ThemePicker themeId={themeId} onChange={setThemeId} />
           <button
             type="button"
+            className={`collab-trigger agent-trigger ${agentOpen ? 'is-active' : ''}`}
+            onClick={() => setAgentOpen((open) => !open)}
+            aria-pressed={agentOpen}
+            title="Toggle AI Agent Panel (Ctrl+Shift+A)"
+          >
+            <span className="collab-trigger__icon" aria-hidden="true">✦</span>
+            AI Agent
+          </button>
+          <button
+            type="button"
             className={`collab-trigger ${collabOpen ? 'is-active' : ''}`}
             onClick={() => setCollabOpen((open) => !open)}
             aria-pressed={collabOpen}
@@ -2274,7 +2610,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <main className={`workspace-main ${collabOpen ? 'has-collab' : ''} ${sidebarOpen ? '' : 'is-sidebar-collapsed'}`}>
+      <main className={`workspace-main ${collabOpen ? 'has-collab' : ''} ${agentOpen ? 'has-agent' : ''} ${sidebarOpen ? '' : 'is-sidebar-collapsed'}`}>
         <NavigatorSidebar
           activeTab={navigatorTab}
           sidebarOpen={sidebarOpen}
@@ -2398,6 +2734,12 @@ export const App: React.FC = () => {
                       return items;
                     }}
                   />
+                  <ProposalCapsule
+                    items={activeProposalItems}
+                    onApprove={handleApproveProposal}
+                    onReject={handleRejectProposal}
+                    onDismiss={handleDismissProposal}
+                  />
                 </div>
                 <EditorMinimap
                   content={activeSession.text.toString()}
@@ -2464,6 +2806,15 @@ export const App: React.FC = () => {
           onCloudConnect={handleCloudConnect}
           onCloudDisconnect={handleCloudDisconnect}
         />
+
+        <AgentPanel
+          open={agentOpen}
+          onClose={() => setAgentOpen(false)}
+          activeFilePath={activeFile?.path ?? null}
+          getWorkspaceFiles={collectWorkspaceFilesForRun}
+          onApplyFile={handleAgentApplyFile}
+          onRunCommand={handleTerminalCommand}
+        />
       </main>
 
       <footer className="statusbar">
@@ -2490,6 +2841,14 @@ export const App: React.FC = () => {
             title="Toggle Workbench Panel (Ctrl+`)"
           >
             ⌘ Terminal / Panel
+          </button>
+          <button
+            type="button"
+            className="statusbar__item statusbar__btn"
+            onClick={() => setAgentOpen((open) => !open)}
+            title="Toggle AI Agent Panel (Ctrl+Shift+A)"
+          >
+            ✦ AI Agent
           </button>
           <span className="statusbar__item">
             <span className={`statusbar__dot statusbar__dot--${peerStatus.state}`} />

@@ -307,10 +307,19 @@ namespace OfflineMesh.Desktop
                         }
                     }
 
-                    // Expose only collaboration endpoints to non-loopback LAN peers.
+                    // Collaboration guests (browser invite link) may reach the
+                    // terminal endpoints, authenticated by an active invite code.
+                    if (!isLoopback && path.StartsWith("/api/v1/terminal", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!IsAuthorizedGuestTerminal(request, false))
+                        {
+                            WriteError(stream, 403, "This endpoint requires a valid collaboration invite code");
+                            return;
+                        }
+                    }
+                    // Expose only collaboration + guest terminal endpoints to non-loopback LAN peers.
                     if (!isLoopback &&
-                        (path.StartsWith("/api/v1/terminal", StringComparison.OrdinalIgnoreCase) ||
-                         path.StartsWith("/api/v1/workspace", StringComparison.OrdinalIgnoreCase) ||
+                        (path.StartsWith("/api/v1/workspace", StringComparison.OrdinalIgnoreCase) ||
                          path.StartsWith("/api/v1/git", StringComparison.OrdinalIgnoreCase) ||
                          path.StartsWith("/api/v1/tunnel", StringComparison.OrdinalIgnoreCase) ||
                          path.StartsWith("/api/v1/collab/proxy", StringComparison.OrdinalIgnoreCase)))
@@ -392,7 +401,11 @@ namespace OfflineMesh.Desktop
                     if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
                         path == "/api/v1/terminal/run-file")
                     {
-                        if (!CheckApiToken(stream, request)) return;
+                        if (!HasValidApiToken(request) && !IsAuthorizedGuestTerminal(request, isLoopback))
+                        {
+                            WriteError(stream, 401, "Missing or invalid OfflineMesh API token or guest invite.");
+                            return;
+                        }
                         HandleRunFile(stream, request);
                         return;
                     }
@@ -400,7 +413,11 @@ namespace OfflineMesh.Desktop
                     if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
                         path == "/api/v1/terminal/exec")
                     {
-                        if (!CheckApiToken(stream, request)) return;
+                        if (!HasValidApiToken(request) && !IsAuthorizedGuestTerminal(request, isLoopback))
+                        {
+                            WriteError(stream, 401, "Missing or invalid OfflineMesh API token or guest invite.");
+                            return;
+                        }
                         HandleExec(stream, request);
                         return;
                     }
@@ -653,7 +670,7 @@ namespace OfflineMesh.Desktop
             header.Append("Content-Length: ").Append(body.Length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
             header.Append("Access-Control-Allow-Origin: *\r\n");
             header.Append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
-            header.Append("Access-Control-Allow-Headers: Content-Type, X-OfflineMesh-Token\r\n");
+            header.Append("Access-Control-Allow-Headers: Content-Type, X-OfflineMesh-Token, X-OfflineMesh-Invite\r\n");
             header.Append("Access-Control-Allow-Private-Network: true\r\n");
             header.Append("Cache-Control: no-store\r\n");
             header.Append("Connection: close\r\n\r\n");
@@ -1276,7 +1293,7 @@ namespace OfflineMesh.Desktop
             header.Append("Cache-Control: no-store\r\n");
             header.Append("Access-Control-Allow-Origin: *\r\n");
             header.Append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
-            header.Append("Access-Control-Allow-Headers: Content-Type, X-OfflineMesh-Token\r\n");
+            header.Append("Access-Control-Allow-Headers: Content-Type, X-OfflineMesh-Token, X-OfflineMesh-Invite\r\n");
             header.Append("Access-Control-Allow-Private-Network: true\r\n");
             header.Append("Connection: close\r\n\r\n");
             byte[] bytes = Encoding.ASCII.GetBytes(header.ToString());
@@ -3274,7 +3291,7 @@ namespace OfflineMesh.Desktop
             header.Append("Content-Length: ").Append(body.Length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
             header.Append("Access-Control-Allow-Origin: *\r\n");
             header.Append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
-            header.Append("Access-Control-Allow-Headers: Content-Type, X-OfflineMesh-Token\r\n");
+            header.Append("Access-Control-Allow-Headers: Content-Type, X-OfflineMesh-Token, X-OfflineMesh-Invite\r\n");
             header.Append("Access-Control-Allow-Private-Network: true\r\n");
             header.Append("Cache-Control: no-store\r\n");
             header.Append("Connection: close\r\n\r\n");
@@ -3922,6 +3939,56 @@ namespace OfflineMesh.Desktop
         /// Returns true when the request is authorized; writes a 401 and returns
         /// false when the token is missing or wrong.
         /// </summary>
+        private bool HasValidApiToken(RequestData request)
+        {
+            string token;
+            return request.Headers.TryGetValue("X-OfflineMesh-Token", out token) &&
+                !string.IsNullOrEmpty(token) &&
+                token.Equals(_apiToken, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Guest browser terminal authorization: a valid, answered (joined)
+        /// invite code is required. When the request arrives on loopback (via
+        /// the cloudflared tunnel), the Origin must match the active tunnel host
+        /// so random localhost websites cannot use a leaked code.
+        /// </summary>
+        private bool IsAuthorizedGuestTerminal(RequestData request, bool isLoopback)
+        {
+            string code;
+            if (!request.Headers.TryGetValue("X-OfflineMesh-Invite", out code)) return false;
+            code = (code ?? string.Empty).Trim().ToUpperInvariant();
+            if (!Regex.IsMatch(code, "^[A-Z]{6}$")) return false;
+            lock (_collabLock)
+            {
+                PruneInvites();
+                CollabInvite invite;
+                if (!_collabInvites.TryGetValue(code, out invite)) return false;
+                if (string.IsNullOrEmpty(invite.AnswerSdp)) return false;
+                // Keep an actively used session alive (sliding TTL).
+                invite.ExpiresAt = DateTime.UtcNow.AddMinutes(30);
+            }
+            if (isLoopback)
+            {
+                string origin;
+                if (request.Headers.TryGetValue("Origin", out origin) && !string.IsNullOrEmpty(origin))
+                {
+                    string tunnelUrl;
+                    lock (_tunnelLock) { tunnelUrl = _tunnelUrl; }
+                    if (string.IsNullOrEmpty(tunnelUrl)) return false;
+                    try
+                    {
+                        return new Uri(origin).Host.Equals(new Uri(tunnelUrl).Host, StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         private bool CheckApiToken(NetworkStream stream, RequestData request)
         {
             string token;

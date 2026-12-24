@@ -1,7 +1,13 @@
 import * as Y from 'yjs';
+import { getFileText } from '@offlinemesh/crdt-engine';
 import { WorkspaceStore, WorkspaceUser } from '../workspace/store';
 import { clearRemoteAwareness, updateRemoteAwareness } from './remote-awareness';
 import { apiFetch, getApiBase } from '../lib/api-client';
+import {
+  ChangeProposal,
+  ProposalAuthor,
+  buildProposalSummary,
+} from './offline-proposals';
 
 export type PeerNetworkMode = 'lan' | 'internet';
 export type PeerRole = 'host' | 'guest' | null;
@@ -28,6 +34,14 @@ export interface PeerMeshOptions {
   mode?: PeerNetworkMode;
   onPresence?: (peers: PeerPresence[]) => void;
   onStatus?: (status: PeerMeshStatus) => void;
+  /** Fired when a reconnecting peer proposes offline edits that conflict with local edits. */
+  onProposal?: (proposal: ChangeProposal) => void;
+  /** Fired when a proposal is approved/rejected (local capsule or own outgoing proposal). */
+  onProposalResolved?: (
+    proposalId: string,
+    approved: boolean,
+    info: { filePath: string; by: string },
+  ) => void;
 }
 
 interface RemoteAwarenessEntry {
@@ -77,6 +91,38 @@ type MeshMessage =
     }
   | {
       v: 1;
+      type: 'proposal';
+      from: string;
+      to?: string;
+      proposalId: string;
+      docName: string;
+      filePath: string;
+      author: ProposalAuthor;
+      baseText: string;
+      proposedText: string;
+      update: string;
+      createdAt: number;
+    }
+  | {
+      v: 1;
+      type: 'proposal-decision';
+      from: string;
+      to?: string;
+      proposalId: string;
+      docName: string;
+      approved: boolean;
+      by: string;
+      update?: string;
+      text?: string;
+    }
+  | {
+      v: 1;
+      type: 'ping';
+      from: string;
+      to?: string;
+    }
+  | {
+      v: 1;
       type: 'bye';
       from: string;
       to?: string;
@@ -91,6 +137,22 @@ interface SignalingPayload {
 
 const SIGNAL_PREFIX = 'OFFLINEMESH1:';
 const COMPACT_PREFIX = 'CO1:';
+const PROPOSAL_APPLY_ORIGIN = 'offlinemesh:proposal-approved';
+const PROPOSAL_REJECT_ORIGIN = 'offlinemesh:proposal-rejected';
+
+type ProposalMessage = Extract<MeshMessage, { type: 'proposal' }>;
+type ProposalDecisionMessage = Extract<MeshMessage, { type: 'proposal-decision' }>;
+
+interface OutgoingProposal {
+  proposalId: string;
+  filePath: string;
+  baseText: string;
+  createdAt: number;
+}
+
+function isFileDocName(docName: string): boolean {
+  return docName.includes(':file:');
+}
 /** Host / join codes are always exactly 6 uppercase letters (A-Z). */
 const SHORT_CODE_RE = /^[A-Z]{6}$/;
 const BROADCAST_CHANNEL = 'offlinemesh:workspace';
@@ -290,6 +352,19 @@ export class PeerMesh {
     (delta: unknown, origin?: unknown) => void
   >();
   private readonly pendingUpdates = new Map<string, Uint8Array[]>();
+  /** File docs: text last known to be shared with connected peers (offline base). */
+  private readonly lastSharedText = new Map<string, string>();
+  /** File docs whose offline edits are held back while a proposal awaits approval. */
+  private readonly heldDocs = new Set<string>();
+  private readonly outgoingProposals = new Map<string, OutgoingProposal>();
+  private readonly incomingProposals = new Map<string, ProposalMessage>();
+  private readonly pendingProposalMessages: ProposalMessage[] = [];
+  private networkOffline =
+    typeof navigator !== 'undefined' ? navigator.onLine === false : false;
+  /** Timestamp of the last proof that at least one transport/link is alive. */
+  private lastPeerActivityAt = 0;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastWakeAt = 0;
   private readonly links = new Map<string, MeshLink>();
   private readonly remotePeers = new Map<string, RemotePeer>();
   private readonly peerConnections = new Map<string, RTCPeerConnection>();
@@ -323,12 +398,20 @@ export class PeerMesh {
 
   private readonly onPresence?: (peers: PeerPresence[]) => void;
   private readonly onStatus?: (status: PeerMeshStatus) => void;
+  private readonly onProposal?: (proposal: ChangeProposal) => void;
+  private readonly onProposalResolved?: (
+    proposalId: string,
+    approved: boolean,
+    info: { filePath: string; by: string },
+  ) => void;
 
   constructor(store: WorkspaceStore, options: PeerMeshOptions = {}) {
     this.store = store;
     this.mode = options.mode ?? 'lan';
     this.onPresence = options.onPresence;
     this.onStatus = options.onStatus;
+    this.onProposal = options.onProposal;
+    this.onProposalResolved = options.onProposalResolved;
   }
 
   getLocalId(): string {
@@ -418,6 +501,7 @@ export class PeerMesh {
       };
       this.links.set(broadcastLink.id, broadcastLink);
       this.broadcastChannel.onmessage = (event: MessageEvent<MeshMessage>) => {
+        if (this.networkOffline) return;
         this.handleMessage(event.data, broadcastLink);
       };
       this.postToAll({
@@ -433,6 +517,13 @@ export class PeerMesh {
 
     window.addEventListener('beforeunload', this.handleBeforeUnload);
     window.addEventListener('online', this.handleOnline);
+    window.addEventListener('offline', this.handleOffline);
+    window.addEventListener('focus', this.handleWake);
+    document.addEventListener('visibilitychange', this.handleWake);
+    // Fast watchdog: retries pending offline proposals and probes link
+    // liveness so the review capsule shows up almost immediately when the
+    // other peer reconnects (even if no `online` event fires).
+    this.watchdogTimer = setInterval(() => this.handleWake(), 900);
     this.emitPresence();
   }
 
@@ -666,6 +757,13 @@ export class PeerMesh {
     this.started = false;
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
     window.removeEventListener('online', this.handleOnline);
+    window.removeEventListener('offline', this.handleOffline);
+    window.removeEventListener('focus', this.handleWake);
+    document.removeEventListener('visibilitychange', this.handleWake);
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
 
@@ -738,6 +836,12 @@ export class PeerMesh {
         this.awarenessListeners.delete(docName);
       }
       this.pendingUpdates.delete(docName);
+      this.lastSharedText.delete(docName);
+      this.heldDocs.delete(docName);
+      this.outgoingProposals.delete(docName);
+      for (const [proposalId, proposal] of Array.from(this.incomingProposals.entries())) {
+        if (proposal.docName === docName) this.incomingProposals.delete(proposalId);
+      }
     }
 
     this.registerDoc(manifestDocName, this.store.getManifestDoc());
@@ -752,10 +856,32 @@ export class PeerMesh {
   private registerDoc(docName: string, doc: Y.Doc): void {
     if (this.docs.get(docName) === doc) return;
     this.docs.set(docName, doc);
+    if (isFileDocName(docName) && !this.lastSharedText.has(docName)) {
+      this.lastSharedText.set(docName, getFileText(doc).toString());
+    }
 
     const handler = (update: Uint8Array, origin: unknown): void => {
       if (origin === this.store.remoteOrigin) return;
       if (isPersistenceOrigin(origin)) return;
+      if (!isFileDocName(docName)) {
+        this.postToAll({
+          v: 1,
+          type: 'doc-update',
+          from: this.localId,
+          docName,
+          update: bytesToBase64(update),
+        });
+        return;
+      }
+      const text = getFileText(doc).toString();
+      if (this.networkOffline) return;
+      if (this.heldDocs.has(docName)) {
+        // Still waiting for the other side to approve our offline proposal:
+        // refresh the proposal preview with the latest text, but do not leak
+        // the edits into the shared doc yet.
+        this.broadcastProposal(docName, doc);
+        return;
+      }
       this.postToAll({
         v: 1,
         type: 'doc-update',
@@ -763,6 +889,16 @@ export class PeerMesh {
         docName,
         update: bytesToBase64(update),
       });
+      // Only track the shared base while at least one peer is actually
+      // connected (and the link proved itself alive recently). Solo/offline or
+      // silently-dropped-network edits stay relative to the last shared
+      // snapshot so they become a review capsule on reconnect.
+      if (
+        this.remotePeers.size > 0 &&
+        Date.now() - this.lastPeerActivityAt < 5000
+      ) {
+        this.lastSharedText.set(docName, text);
+      }
     };
     doc.on('update', handler);
     this.docListeners.set(docName, handler);
@@ -773,6 +909,17 @@ export class PeerMesh {
         Y.applyUpdate(doc, update, this.store.remoteOrigin);
       }
       this.pendingUpdates.delete(docName);
+    }
+    const queuedProposals = this.pendingProposalMessages.filter((p) => p.docName === docName);
+    if (queuedProposals.length > 0) {
+      for (let i = this.pendingProposalMessages.length - 1; i >= 0; i--) {
+        if (this.pendingProposalMessages[i]!.docName === docName) {
+          this.pendingProposalMessages.splice(i, 1);
+        }
+      }
+      for (const proposal of queuedProposals) {
+        this.handleProposal(proposal, doc);
+      }
     }
   }
 
@@ -827,7 +974,7 @@ export class PeerMesh {
       // keeps offline edits recoverable.
       void pc;
       this.connectRelayLink(code);
-    }, 2000);
+    }, 800);
     this.relayTimers.set(code, timer);
   }
 
@@ -900,10 +1047,11 @@ export class PeerMesh {
           )}&after=${poller.after}`,
           undefined,
           baseOverride,
-          4000,
+          1500,
         );
         if (res.ok && !poller.stopped) {
           pollOk = true;
+          this.lastPeerActivityAt = Date.now();
           const data = (await res.json()) as {
             messages?: Array<{ seq: number; clientId: string; data: string }>;
             nextSeq?: number;
@@ -950,7 +1098,7 @@ export class PeerMesh {
       pollInFlight = false;
       if (poller.stopped || !this.started) return;
       if (poller.timer) clearTimeout(poller.timer);
-      poller.timer = setTimeout(() => void poll(), 450);
+      poller.timer = setTimeout(() => void poll(), 160);
     };
 
     poller.resync = () => {
@@ -1106,8 +1254,11 @@ export class PeerMesh {
 
   private handleMessage(message: MeshMessage, link: MeshLink): void {
     if (!message || message.v !== 1) return;
+    if (this.networkOffline) return;
     if (message.to && message.to !== this.localId) return;
     if (message.from === this.localId) return;
+    this.lastPeerActivityAt = Date.now();
+    if (message.type === 'ping') return;
 
     if (message.type === 'bye') {
       if (link.peerIds) link.peerIds.delete(message.from);
@@ -1140,9 +1291,30 @@ export class PeerMesh {
       return;
     }
 
+    if (message.type === 'proposal') {
+      const doc = this.docs.get(message.docName);
+      if (!doc) {
+        this.pendingProposalMessages.push(message);
+        return;
+      }
+      this.handleProposal(message, doc);
+      return;
+    }
+
+    if (message.type === 'proposal-decision') {
+      this.handleProposalDecision(message);
+      return;
+    }
+
     if (message.type === 'doc-full' || message.type === 'doc-update') {
       const doc = this.docs.get(message.docName);
       const update = base64ToBytes(message.update);
+      // While our own offline proposal is held for approval, ignore incoming
+      // document states so the local file stays at the offline version until
+      // the decision arrives (the decision carries the merged state).
+      if (doc && isFileDocName(message.docName) && this.heldDocs.has(message.docName)) {
+        return;
+      }
       if (!doc) {
         const pending = this.pendingUpdates.get(message.docName) ?? [];
         pending.push(update);
@@ -1151,6 +1323,9 @@ export class PeerMesh {
       }
       try {
         Y.applyUpdate(doc, update, this.store.remoteOrigin);
+        if (isFileDocName(message.docName) && this.remotePeers.size > 0) {
+          this.lastSharedText.set(message.docName, getFileText(doc).toString());
+        }
       } catch {
         // A malformed or stale update must not break local editing.
       }
@@ -1183,6 +1358,14 @@ export class PeerMesh {
   /** Sends the full Yjs state to every peer on the link, or only to `to` when given. */
   private sendFullStateTo(link: MeshLink, to?: string): void {
     for (const [docName, doc] of this.docs) {
+      if (isFileDocName(docName)) {
+        const text = getFileText(doc).toString();
+        const base = this.lastSharedText.get(docName) ?? text;
+        if (text !== base || this.heldDocs.has(docName)) {
+          this.sendOrRefreshProposal(link, to, docName, doc);
+          continue;
+        }
+      }
       const update = Y.encodeStateAsUpdate(doc);
       link.send({
         v: 1,
@@ -1208,7 +1391,266 @@ export class PeerMesh {
     }
   }
 
+  private filePathForDoc(docName: string): string {
+    const session = this.store.getSessions().find((s) => s.docName === docName);
+    if (session) return session.path;
+    const outgoing = this.outgoingProposals.get(docName);
+    if (outgoing) return outgoing.filePath;
+    return 'workspace file';
+  }
+
+  private buildProposalMessage(docName: string, doc: Y.Doc, entry: OutgoingProposal): ProposalMessage {
+    const text = getFileText(doc).toString();
+    return {
+      v: 1,
+      type: 'proposal',
+      from: this.localId,
+      proposalId: entry.proposalId,
+      docName,
+      filePath: this.filePathForDoc(docName),
+      author: { ...this.store.user },
+      baseText: entry.baseText,
+      proposedText: text,
+      update: bytesToBase64(Y.encodeStateAsUpdate(doc)),
+      createdAt: entry.createdAt,
+    };
+  }
+
+  private sendOrRefreshProposal(link: MeshLink, to: string | undefined, docName: string, doc: Y.Doc): void {
+    const text = getFileText(doc).toString();
+    let entry = this.outgoingProposals.get(docName);
+    if (!entry) {
+      entry = {
+        proposalId: crypto.randomUUID(),
+        filePath: this.filePathForDoc(docName),
+        baseText: this.lastSharedText.get(docName) ?? text,
+        createdAt: Date.now(),
+      };
+      this.outgoingProposals.set(docName, entry);
+    }
+    if (text === entry.baseText) {
+      // Offline edits were undone; release the hold and sync normally.
+      this.outgoingProposals.delete(docName);
+      this.heldDocs.delete(docName);
+      link.send({
+        v: 1,
+        type: 'doc-full',
+        from: this.localId,
+        to,
+        docName,
+        update: bytesToBase64(Y.encodeStateAsUpdate(doc)),
+      });
+      return;
+    }
+    this.heldDocs.add(docName);
+    const message = this.buildProposalMessage(docName, doc, entry);
+    message.to = to;
+    link.send(message);
+  }
+
+  /** Broadcasts held/pending offline edits immediately (without waiting for handshake). */
+  private announceOfflineChanges(): void {
+    if (this.networkOffline) return;
+    for (const [docName, doc] of this.docs) {
+      if (!isFileDocName(docName)) continue;
+      const text = getFileText(doc).toString();
+      const base = this.lastSharedText.get(docName) ?? text;
+      if (text === base && !this.heldDocs.has(docName)) continue;
+      let entry = this.outgoingProposals.get(docName);
+      if (!entry) {
+        if (text === base) continue;
+        entry = {
+          proposalId: crypto.randomUUID(),
+          filePath: this.filePathForDoc(docName),
+          baseText: base,
+          createdAt: Date.now(),
+        };
+        this.outgoingProposals.set(docName, entry);
+      }
+      if (text === entry.baseText) {
+        this.outgoingProposals.delete(docName);
+        this.heldDocs.delete(docName);
+        continue;
+      }
+      this.heldDocs.add(docName);
+      this.postToAll(this.buildProposalMessage(docName, doc, entry));
+    }
+  }
+
+  private broadcastProposal(docName: string, doc: Y.Doc): void {
+    const entry = this.outgoingProposals.get(docName);
+    if (!entry) return;
+    this.postToAll(this.buildProposalMessage(docName, doc, entry));
+  }
+
+  private toPublicProposal(message: ProposalMessage): ChangeProposal {
+    return {
+      id: message.proposalId,
+      docName: message.docName,
+      filePath: message.filePath,
+      author: message.author,
+      baseText: message.baseText,
+      proposedText: message.proposedText,
+      createdAt: message.createdAt,
+      summary: buildProposalSummary(message.baseText, message.proposedText),
+    };
+  }
+
+  private handleProposal(message: ProposalMessage, doc: Y.Doc): void {
+    const existing = this.incomingProposals.get(message.proposalId);
+    if (existing) {
+      const changed =
+        existing.proposedText !== message.proposedText ||
+        existing.baseText !== message.baseText ||
+        existing.update !== message.update ||
+        existing.filePath !== message.filePath;
+      if (changed) {
+        this.incomingProposals.set(message.proposalId, message);
+        this.onProposal?.(this.toPublicProposal(message));
+      }
+      return;
+    }
+    const localText = getFileText(doc).toString();
+    if (message.proposedText === localText) {
+      // Both sides already have identical content: release the sender's hold.
+      this.sendProposalDecision(message.proposalId, message.docName, true, doc, undefined);
+      return;
+    }
+    if (localText === message.baseText || localText === '') {
+      // No local edits on this file since the sender's base: merge silently.
+      try {
+        Y.applyUpdate(doc, base64ToBytes(message.update), PROPOSAL_APPLY_ORIGIN);
+      } catch {
+        // Malformed proposal update: ask sender to keep its hold.
+        return;
+      }
+      this.lastSharedText.set(message.docName, getFileText(doc).toString());
+      this.sendProposalDecision(message.proposalId, message.docName, true, doc, undefined);
+      return;
+    }
+    // Both peers edited the same file -> show the review capsule and hold.
+    this.incomingProposals.set(message.proposalId, message);
+    this.onProposal?.(this.toPublicProposal(message));
+  }
+
+  private sendProposalDecision(
+    proposalId: string,
+    docName: string,
+    approved: boolean,
+    doc: Y.Doc,
+    fallbackFilePath: string | undefined,
+  ): void {
+    const decision: ProposalDecisionMessage = {
+      v: 1,
+      type: 'proposal-decision',
+      from: this.localId,
+      proposalId,
+      docName,
+      approved,
+      by: this.store.user.name,
+      update: bytesToBase64(Y.encodeStateAsUpdate(doc)),
+      text: getFileText(doc).toString(),
+    };
+    if (!approved && fallbackFilePath) {
+      // filePath is only used for local logging callbacks.
+    }
+    this.postToAll(decision);
+  }
+
+  private handleProposalDecision(message: ProposalDecisionMessage): void {
+    const outgoing = Array.from(this.outgoingProposals.entries()).find(
+      ([, entry]) => entry.proposalId === message.proposalId,
+    );
+    if (outgoing) {
+      const [docName, entry] = outgoing;
+      this.outgoingProposals.delete(docName);
+      this.heldDocs.delete(docName);
+      const doc = this.docs.get(docName);
+      if (doc) {
+        if (message.approved) {
+          if (message.update) {
+            try {
+              Y.applyUpdate(doc, base64ToBytes(message.update), this.store.remoteOrigin);
+            } catch {
+              // Ignore stale decision updates.
+            }
+          }
+        } else if (typeof message.text === 'string') {
+          const ytext = getFileText(doc);
+          if (ytext.toString() !== message.text) {
+            doc.transact(() => {
+              ytext.delete(0, ytext.length);
+              ytext.insert(0, message.text!);
+            }, PROPOSAL_REJECT_ORIGIN);
+          }
+        }
+        this.lastSharedText.set(docName, getFileText(doc).toString());
+      }
+      this.onProposalResolved?.(message.proposalId, message.approved, {
+        filePath: entry.filePath,
+        by: message.by || 'Peer',
+      });
+      return;
+    }
+
+    const pending = this.incomingProposals.get(message.proposalId);
+    if (!pending) return;
+    this.incomingProposals.delete(message.proposalId);
+    const doc = this.docs.get(pending.docName);
+    if (doc && message.update) {
+      try {
+        Y.applyUpdate(doc, base64ToBytes(message.update), this.store.remoteOrigin);
+        this.lastSharedText.set(pending.docName, getFileText(doc).toString());
+      } catch {
+        // Ignore stale decision updates.
+      }
+    }
+    this.onProposalResolved?.(message.proposalId, message.approved, {
+      filePath: pending.filePath,
+      by: message.by || 'Peer',
+    });
+  }
+
+  /** Approve a pending proposal on the online peer: merge the offline code into the file. */
+  approveProposal(proposalId: string): boolean {
+    const proposal = this.incomingProposals.get(proposalId);
+    if (!proposal) return false;
+    const doc = this.docs.get(proposal.docName);
+    if (!doc) return false;
+    this.incomingProposals.delete(proposalId);
+    try {
+      Y.applyUpdate(doc, base64ToBytes(proposal.update), PROPOSAL_APPLY_ORIGIN);
+    } catch {
+      this.incomingProposals.set(proposalId, proposal);
+      return false;
+    }
+    const mergedText = getFileText(doc).toString();
+    this.lastSharedText.set(proposal.docName, mergedText);
+    this.sendProposalDecision(proposal.proposalId, proposal.docName, true, doc, proposal.filePath);
+    this.onProposalResolved?.(proposal.proposalId, true, {
+      filePath: proposal.filePath,
+      by: this.store.user.name,
+    });
+    return true;
+  }
+
+  /** Reject a pending proposal: keep the online file and tell the peer to drop its edits. */
+  rejectProposal(proposalId: string): boolean {
+    const proposal = this.incomingProposals.get(proposalId);
+    if (!proposal) return false;
+    const doc = this.docs.get(proposal.docName);
+    if (!doc) return false;
+    this.incomingProposals.delete(proposalId);
+    this.sendProposalDecision(proposal.proposalId, proposal.docName, false, doc, proposal.filePath);
+    this.onProposalResolved?.(proposal.proposalId, false, {
+      filePath: proposal.filePath,
+      by: this.store.user.name,
+    });
+    return true;
+  }
+
   private postToAll(message: MeshMessage): void {
+    if (this.networkOffline) return;
     for (const link of this.links.values()) {
       try {
         link.send(message);
@@ -1361,14 +1803,42 @@ export class PeerMesh {
     }
   }
 
+  private handleOffline = (): void => {
+    this.networkOffline = true;
+    this.lastPeerActivityAt = 0;
+  };
+
   private handleOnline = (): void => {
-    for (const poller of this.relayPollers.values()) {
-      try {
-        poller.resync?.();
-      } catch {
-        // Ignore individual relay resync errors.
+    this.networkOffline = false;
+    const announce = (): void => {
+      if (!this.started || this.networkOffline) return;
+      // Immediate proposal push + handshake; no waiting for poll timers.
+      this.postToAll({ v: 1, type: 'hello', from: this.localId, user: this.store.user });
+      this.announceOfflineChanges();
+      for (const poller of this.relayPollers.values()) {
+        try {
+          poller.resync?.();
+        } catch {
+          // Ignore individual relay resync errors.
+        }
       }
-    }
+    };
+    announce();
+    // Retry twice in case transports/tunnels take a moment to settle.
+    window.setTimeout(announce, 180);
+    window.setTimeout(announce, 650);
+  };
+
+  private handleWake = (): void => {
+    if (!this.started || this.networkOffline) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (now - this.lastWakeAt < 650) return;
+    this.lastWakeAt = now;
+    // Heartbeat so silent network drops are noticed within a few seconds and
+    // any held offline proposal is retried until the capsule appears.
+    this.postToAll({ v: 1, type: 'ping', from: this.localId });
+    this.announceOfflineChanges();
   };
 
   private handleBeforeUnload = (): void => {
