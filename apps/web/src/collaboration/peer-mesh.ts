@@ -298,7 +298,13 @@ export class PeerMesh {
   private readonly relayTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly relayPollers = new Map<
     string,
-    { timer: ReturnType<typeof setTimeout> | null; stopped: boolean; after: number; base: string | undefined }
+    {
+      timer: ReturnType<typeof setTimeout> | null;
+      stopped: boolean;
+      after: number;
+      base: string | undefined;
+      resync?: () => void;
+    }
   >();
 
   private signalingBase: string = readStoredSignalingBase();
@@ -426,6 +432,7 @@ export class PeerMesh {
     }
 
     window.addEventListener('beforeunload', this.handleBeforeUnload);
+    window.addEventListener('online', this.handleOnline);
     this.emitPresence();
   }
 
@@ -658,6 +665,7 @@ export class PeerMesh {
     if (!this.started) return;
     this.started = false;
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
+    window.removeEventListener('online', this.handleOnline);
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
 
@@ -834,13 +842,23 @@ export class PeerMesh {
       typeof window !== 'undefined' && window.location.hostname === 'offlinemesh.local';
     const baseOverride = insideDesktopShell && this.signalingIsOwnTunnel ? LOCAL_API_BASE : undefined;
     const clientId = this.localId;
-    const poller = {
-      timer: null as ReturnType<typeof setTimeout> | null,
+    const poller: {
+      timer: ReturnType<typeof setTimeout> | null;
+      stopped: boolean;
+      after: number;
+      base: string | undefined;
+      resync?: () => void;
+    } = {
+      timer: null,
       stopped: false,
       after: 0,
       base: baseOverride,
     };
     this.relayPollers.set(code, poller);
+    let relayConnected = false;
+    let resyncNeeded = false;
+    let pollInFlight = false;
+
     const linkId = `relay:${code}`;
     const link: MeshLink = {
       id: linkId,
@@ -862,27 +880,27 @@ export class PeerMesh {
     };
     this.links.set(linkId, link);
 
-    // Stored inbox semantics: these messages are delivered even if the other
-    // side joins the room a few seconds (or minutes) later.
-    link.send({ v: 1, type: 'hello', from: clientId, user: this.store.user });
-    this.sendFullStateTo(link, clientId);
-    let relayConnected = false;
-    let resyncNeeded = false;
     const sendHelloAndState = (): void => {
       link.send({ v: 1, type: 'hello', from: clientId, user: this.store.user });
       this.sendFullStateTo(link, clientId);
     };
 
+    // Stored inbox semantics: these messages are delivered even if the other
+    // side joins the room a few seconds (or minutes) later.
+    sendHelloAndState();
+
     const poll = async (): Promise<void> => {
-      if (poller.stopped || !this.started) return;
+      if (poller.stopped || !this.started || pollInFlight) return;
+      pollInFlight = true;
       let pollOk = false;
       try {
-        const res = await this.signalFetch(
+        const res = await this.relayFetch(
           `/api/v1/collab/relay-http/${encodeURIComponent(code)}/poll?clientId=${encodeURIComponent(
             clientId,
           )}&after=${poller.after}`,
           undefined,
           baseOverride,
+          4000,
         );
         if (res.ok && !poller.stopped) {
           pollOk = true;
@@ -909,18 +927,31 @@ export class PeerMesh {
           resyncNeeded = true;
         }
       } catch {
-        // Network dropped or proxy unavailable: retry and resync when back.
+        // Network dropped, timed out or proxy unavailable: retry and resync when back.
         resyncNeeded = true;
       }
-      // After any failed send/poll (offline period, dropped connection),
-      // resend the full Yjs doc state once the link is healthy again. This is
-      // what restores edits made while disconnected.
+      // After any failed send/poll (offline period, dropped connection), resend
+      // the full Yjs doc state once the link is healthy again. This restores
+      // edits made while disconnected.
       if (pollOk && resyncNeeded && !poller.stopped) {
         resyncNeeded = false;
         sendHelloAndState();
       }
+      pollInFlight = false;
       if (poller.stopped || !this.started) return;
-      poller.timer = setTimeout(() => void poll(), 500);
+      if (poller.timer) clearTimeout(poller.timer);
+      poller.timer = setTimeout(() => void poll(), 450);
+    };
+
+    poller.resync = () => {
+      resyncNeeded = true;
+      if (!pollInFlight && !poller.stopped) {
+        if (poller.timer) {
+          clearTimeout(poller.timer);
+          poller.timer = null;
+        }
+        void poll();
+      }
     };
     void poll();
   }
@@ -942,6 +973,25 @@ export class PeerMesh {
     }
   }
 
+  private async relayFetch(
+    path: string,
+    init: RequestInit | undefined,
+    baseOverride: string | undefined,
+    timeoutMs: number,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await this.signalFetch(
+        path,
+        { ...(init ?? {}), signal: controller.signal },
+        baseOverride,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async postHttpRelay(
     code: string,
     clientId: string,
@@ -949,7 +999,7 @@ export class PeerMesh {
     baseOverride?: string,
   ): Promise<boolean> {
     try {
-      const res = await this.signalFetch(
+      const res = await this.relayFetch(
         `/api/v1/collab/relay-http/${encodeURIComponent(code)}/send`,
         {
           method: 'POST',
@@ -957,6 +1007,7 @@ export class PeerMesh {
           body: JSON.stringify({ clientId, data: JSON.stringify(message) }),
         },
         baseOverride,
+        8000,
       );
       return res.ok;
     } catch {
@@ -1298,6 +1349,16 @@ export class PeerMesh {
       // Ignore already-closed channel.
     }
   }
+
+  private handleOnline = (): void => {
+    for (const poller of this.relayPollers.values()) {
+      try {
+        poller.resync?.();
+      } catch {
+        // Ignore individual relay resync errors.
+      }
+    }
+  };
 
   private handleBeforeUnload = (): void => {
     this.postToAll({ v: 1, type: 'bye', from: this.localId });

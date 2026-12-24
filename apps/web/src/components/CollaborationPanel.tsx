@@ -251,14 +251,39 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     if (!open || !mesh) return;
     const params = new URLSearchParams(window.location.search);
     const joinParam = params.get('join')?.trim().toUpperCase();
+    let candidate: string | null = null;
     if (joinParam && /^[A-Z]{6}$/.test(joinParam)) {
-      setRole('guest');
-      setJoinInvite(joinParam);
+      candidate = joinParam;
+      try {
+        window.sessionStorage.setItem('offlinemesh.pendingJoin', joinParam);
+      } catch {
+        // Storage may be unavailable.
+      }
       window.history.replaceState({}, '', window.location.pathname);
+    } else {
+      // After a reload while offline/online, auto-rejoin the same room so
+      // pending browser edits reconnect without re-entering the link.
+      try {
+        const stored = window.sessionStorage.getItem('offlinemesh.pendingJoin')?.trim().toUpperCase();
+        if (stored && /^[A-Z]{6}$/.test(stored)) candidate = stored;
+      } catch {
+        // Storage may be unavailable.
+      }
+    }
+    if (candidate) {
+      setRole('guest');
+      setJoinInvite(candidate);
       setBusy(true);
       mesh
-        .acceptInvite(joinParam)
-        .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+        .acceptInvite(candidate)
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : String(err));
+          try {
+            window.sessionStorage.removeItem('offlinemesh.pendingJoin');
+          } catch {
+            // Ignore.
+          }
+        })
         .finally(() => setBusy(false));
     }
   }, [mesh, open]);
@@ -468,6 +493,13 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     setError('');
     try {
       await mesh.acceptInvite(joinInvite);
+      if (normalizedJoinCode) {
+        try {
+          window.sessionStorage.setItem('offlinemesh.pendingJoin', normalizedJoinCode);
+        } catch {
+          // Storage may be unavailable.
+        }
+      }
     } catch (err) {
       showError(err);
     } finally {
