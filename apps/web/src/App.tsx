@@ -13,7 +13,11 @@ import {
   getFileText,
 } from '@offlinemesh/crdt-engine';
 import { extractFileSymbols, WorkspaceSymbolItem } from './editor/autocomplete';
-import { runPythonInBrowser } from './editor/pythonRunner';
+import {
+  createPythonEnvironment,
+  installPythonPackage,
+  runPythonInBrowser,
+} from './editor/pythonRunner';
 import { AgentPanel } from './components/AgentPanel';
 import { ConflictJournal } from '@offlinemesh/conflict-engine';
 import { SyncStatusBadge } from './components/SyncStatusBadge';
@@ -715,6 +719,19 @@ export const App: React.FC = () => {
       const cmd = parts[0]?.toLowerCase() ?? '';
       const arg = parts.slice(1).join(' ');
 
+      if ((cmd === 'python' || cmd === 'python3') && parts[1] === '-m' && parts[2] === 'venv') {
+        const envName = parts[3] || '.venv';
+        const res = await createPythonEnvironment(envName);
+        appendLog('Python', res.output);
+        return res.output;
+      }
+      if ((cmd === 'pip' || cmd === 'pip3') && parts[1] === 'install') {
+        const pkg = parts.slice(2).join(' ');
+        const res = await installPythonPackage(pkg);
+        appendLog('Python', res.output);
+        return res.output;
+      }
+
       switch (cmd) {
         case 'help':
           return [
@@ -723,6 +740,8 @@ export const App: React.FC = () => {
             '  ide:files            List in-browser CRDT workspace files',
             '  touch <path>         Create a new file in browser CRDT workspace (e.g. touch .env)',
             '  run                  Run active JS file in browser sandbox',
+            '  python -m venv .venv Create in-browser Python environment (Pyodide)',
+            '  pip install <pkg>    Install Python package in browser environment',
             '  env                  Create .env in browser CRDT workspace',
             '  sync                 Show CRDT & server sync status',
             '  ports                Switch to Ports tab',
