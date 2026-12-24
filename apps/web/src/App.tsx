@@ -1378,11 +1378,9 @@ export const App: React.FC = () => {
             type="button"
             className={`collab-trigger ${agentOpen ? 'is-active' : ''}`}
             onClick={() => {
-              setAgentOpen((open) => {
-                const next = !open;
-                if (next) setCollabOpen(false);
-                return next;
-              });
+              const next = !agentOpen;
+              setAgentOpen(next);
+              if (next) setCollabOpen(false);
             }}
             aria-pressed={agentOpen}
           >
@@ -1393,11 +1391,9 @@ export const App: React.FC = () => {
             type="button"
             className={`collab-trigger ${collabOpen ? 'is-active' : ''}`}
             onClick={() => {
-              setCollabOpen((open) => {
-                const next = !open;
-                if (next) setAgentOpen(false);
-                return next;
-              });
+              const next = !collabOpen;
+              setCollabOpen(next);
+              if (next) setAgentOpen(false);
             }}
             aria-pressed={collabOpen}
           >
