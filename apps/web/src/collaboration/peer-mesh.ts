@@ -73,6 +73,7 @@ type MeshMessage =
       to?: string;
       docName: string;
       update: string;
+      hasEdits?: boolean;
     }
   | {
       v: 1;
@@ -227,6 +228,16 @@ export class PeerMesh {
     (delta: unknown, origin?: unknown) => void
   >();
   private readonly pendingUpdates = new Map<string, Uint8Array[]>();
+  private readonly locallyEditedDocs = new Set<string>(
+    (() => {
+      try {
+        const raw = window.localStorage.getItem('colab-offline:edited-docs');
+        return raw ? (JSON.parse(raw) as string[]) : [];
+      } catch {
+        return [];
+      }
+    })(),
+  );
   private readonly links = new Map<string, MeshLink>();
   private readonly remotePeers = new Map<string, RemotePeer>();
   private readonly peerConnections = new Map<string, RTCPeerConnection>();
@@ -572,6 +583,17 @@ export class PeerMesh {
     const handler = (update: Uint8Array, origin: unknown): void => {
       if (origin === this.store.remoteOrigin) return;
       if (isPersistenceOrigin(origin)) return;
+      if (!this.locallyEditedDocs.has(docName)) {
+        this.locallyEditedDocs.add(docName);
+        try {
+          window.localStorage.setItem(
+            'colab-offline:edited-docs',
+            JSON.stringify([...this.locallyEditedDocs]),
+          );
+        } catch {
+          // Ignore storage quota errors.
+        }
+      }
       this.postToAll({
         v: 1,
         type: 'doc-update',
@@ -849,16 +871,36 @@ export class PeerMesh {
         this.pendingUpdates.set(message.docName, pending);
         return;
       }
-      if (message.type === 'doc-full' && this.onDivergence) {
+      if (message.type === 'doc-full') {
         const fileMatch = /:file:([^:]+)$/.exec(message.docName);
         if (fileMatch) {
+          const localHasEdits = this.locallyEditedDocs.has(message.docName);
+          const remoteHasEdits = Boolean(message.hasEdits);
+
+          if (!remoteHasEdits) {
+            // Remote peer just joined with unedited default/seed state; never overwrite or pop a capsule.
+            return;
+          }
+
           const localContent = doc.getText('content').toString();
           const remoteDoc = new Y.Doc();
           Y.applyUpdate(remoteDoc, update);
           const remoteContent = remoteDoc.getText('content').toString();
           remoteDoc.destroy();
 
-          if (localContent.trim() && remoteContent.trim() && localContent !== remoteContent) {
+          if (!localHasEdits) {
+            // Local peer hasn't edited this file yet; fast-forward cleanly without showing a capsule.
+            if (localContent !== remoteContent) {
+              const text = doc.getText('content');
+              doc.transact(() => {
+                text.delete(0, text.length);
+                text.insert(0, remoteContent);
+              }, this.store.remoteOrigin);
+            }
+            return;
+          }
+
+          if (this.onDivergence && localContent.trim() && remoteContent.trim() && localContent !== remoteContent) {
             const mergedDoc = new Y.Doc();
             Y.applyUpdate(mergedDoc, Y.encodeStateAsUpdate(doc));
             Y.applyUpdate(mergedDoc, update);
@@ -922,6 +964,7 @@ export class PeerMesh {
         to,
         docName,
         update: bytesToBase64(update),
+        hasEdits: this.locallyEditedDocs.has(docName),
       });
     }
     for (const session of this.store.getSessions()) {
