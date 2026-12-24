@@ -3468,3 +3468,11 @@ button {
 .med-diff-text {
   overflow-x: visible;
 }
+
+/* --- Google Meet-style P2P Voice Mic Button --- */
+.mic-trigger.is-mic-on {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(52, 211, 153, 0.65);
+  color: #6ee7b7;
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.25), 0 0 14px rgba(16, 185, 129, 0.28);
+}

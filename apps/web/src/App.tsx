@@ -44,7 +44,18 @@ import {
   CloudCollabConfig,
   CloudCollabStatus,
 } from './collaboration/cloud-collab';
-import { PeerMesh, PeerMeshStatus } from './collaboration/peer-mesh';
+import { PeerMesh, PeerMeshStatus, PeerVoiceState } from './collaboration/peer-mesh';
+
+const RemoteAudioPlayer: React.FC<{ stream: MediaStream }> = ({ stream }) => {
+  const ref = useRef<HTMLAudioElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    void el.play().catch(() => undefined);
+  }, [stream]);
+  return <audio ref={ref} autoPlay playsInline style={{ display: 'none' }} />;
+};
 import { PresencePeer } from './collaboration/presence';
 import { detectLanguage } from './languages';
 import {
@@ -162,6 +173,10 @@ export const App: React.FC = () => {
   const [hasLocalError, setHasLocalError] = useState<boolean>(false);
   const [collabOpen, setCollabOpen] = useState<boolean>(true);
   const [agentOpen, setAgentOpen] = useState<boolean>(false);
+  const [voiceState, setVoiceState] = useState<PeerVoiceState>({
+    micEnabled: false,
+    remoteStreams: [],
+  });
   const [mesh, setMesh] = useState<PeerMesh | null>(null);
   const [peerStatus, setPeerStatus] = useState<PeerMeshStatus>(INITIAL_PEER_STATUS);
   const [presence, setPresence] = useState<PresencePeer[]>([]);
@@ -333,6 +348,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     const peerMesh = new PeerMesh(workspaceStore, {
       onStatus: setPeerStatus,
+      onVoiceChange: (voice) => {
+        setVoiceState(voice);
+        if (voice.error) {
+          appendLog('Voice', voice.error);
+        }
+      },
       onDivergence: (ev) => {
         journal.recordConflict({
           projectId: DEMO_PROJECT_ID,
@@ -1418,6 +1439,32 @@ export const App: React.FC = () => {
             {isOnline ? 'Online' : 'Offline'}
           </span>
           <ThemePicker themeId={themeId} onChange={setThemeId} />
+          <button
+            type="button"
+            className={`collab-trigger mic-trigger ${voiceState.micEnabled ? 'is-mic-on' : ''}`}
+            onClick={() => {
+              void mesh?.toggleMic();
+            }}
+            aria-pressed={voiceState.micEnabled}
+            title={
+              voiceState.error
+                ? voiceState.error
+                : voiceState.micEnabled
+                  ? 'Mute microphone'
+                  : 'Turn on microphone (P2P Voice)'
+            }
+          >
+            <span className="collab-trigger__icon" aria-hidden="true">
+              {voiceState.micEnabled ? '🎙️' : '🔇'}
+            </span>
+            {voiceState.micEnabled ? 'Mic On' : 'Mic Off'}
+            {voiceState.remoteStreams.length > 0 && (
+              <span className="collab-trigger__live" title="Peer voice active" />
+            )}
+          </button>
+          {voiceState.remoteStreams.map((stream) => (
+            <RemoteAudioPlayer key={stream.id} stream={stream} />
+          ))}
           <button
             type="button"
             className={`collab-trigger ${agentOpen ? 'is-active' : ''}`}

@@ -33,11 +33,18 @@ export interface PeerDivergenceEvent {
   mergedContent: string;
 }
 
+export interface PeerVoiceState {
+  micEnabled: boolean;
+  remoteStreams: MediaStream[];
+  error?: string;
+}
+
 export interface PeerMeshOptions {
   mode?: PeerNetworkMode;
   onPresence?: (peers: PeerPresence[]) => void;
   onStatus?: (status: PeerMeshStatus) => void;
   onDivergence?: (event: PeerDivergenceEvent) => boolean;
+  onVoiceChange?: (voice: PeerVoiceState) => void;
 }
 
 interface RemoteAwarenessEntry {
@@ -89,6 +96,20 @@ type MeshMessage =
       type: 'bye';
       from: string;
       to?: string;
+    }
+  | {
+      v: 1;
+      type: 'rtc-offer' | 'rtc-answer';
+      from: string;
+      to?: string;
+      sdp: RTCSessionDescriptionInit;
+    }
+  | {
+      v: 1;
+      type: 'rtc-ice';
+      from: string;
+      to?: string;
+      candidate: RTCIceCandidateInit;
     };
 
 interface SignalingPayload {
@@ -261,6 +282,10 @@ export class PeerMesh {
   private readonly onPresence?: (peers: PeerPresence[]) => void;
   private readonly onStatus?: (status: PeerMeshStatus) => void;
   private readonly onDivergence?: (event: PeerDivergenceEvent) => boolean;
+  private readonly onVoiceChange?: (voice: PeerVoiceState) => void;
+  private localAudioStream: MediaStream | null = null;
+  private micEnabled = false;
+  private readonly remoteAudioStreams = new Map<string, MediaStream>();
 
   constructor(store: WorkspaceStore, options: PeerMeshOptions = {}) {
     this.store = store;
@@ -268,6 +293,7 @@ export class PeerMesh {
     this.onPresence = options.onPresence;
     this.onStatus = options.onStatus;
     this.onDivergence = options.onDivergence;
+    this.onVoiceChange = options.onVoiceChange;
   }
 
   getLocalId(): string {
@@ -336,6 +362,14 @@ export class PeerMesh {
   async createHostInvite(): Promise<string> {
     this.role = 'host';
     this.closePendingHost();
+    if (this.localAudioStream) {
+      for (const track of this.localAudioStream.getTracks()) {
+        track.stop();
+      }
+      this.localAudioStream = null;
+    }
+    this.micEnabled = false;
+    this.remoteAudioStreams.clear();
     this.setState('waiting', 'Waiting for a guest answer');
 
     const pc = this.createPeerConnection('host');
@@ -489,6 +523,91 @@ export class PeerMesh {
     this.setState('connecting', 'Negotiating the peer connection');
   }
 
+  public async toggleMic(): Promise<boolean> {
+    if (this.micEnabled) {
+      this.micEnabled = false;
+      if (this.localAudioStream) {
+        for (const track of this.localAudioStream.getAudioTracks()) {
+          track.enabled = false;
+        }
+      }
+      this.emitVoice();
+      return false;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this.emitVoice('Microphone is not supported in this browser (HTTPS required).');
+      return false;
+    }
+
+    try {
+      if (!this.localAudioStream) {
+        this.localAudioStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      }
+      for (const track of this.localAudioStream.getAudioTracks()) {
+        track.enabled = true;
+      }
+      this.micEnabled = true;
+
+      for (const [connId, pc] of this.peerConnections) {
+        await this.attachLocalAudioToConnection(pc, connId, true);
+      }
+
+      this.emitVoice();
+      return true;
+    } catch (err) {
+      this.micEnabled = false;
+      const msg = err instanceof Error ? err.message : 'Microphone permission denied';
+      this.emitVoice(msg);
+      return false;
+    }
+  }
+
+  private emitVoice(error?: string): void {
+    this.onVoiceChange?.({
+      micEnabled: this.micEnabled,
+      remoteStreams: [...this.remoteAudioStreams.values()],
+      error,
+    });
+  }
+
+  private async attachLocalAudioToConnection(
+    pc: RTCPeerConnection,
+    _connId: string,
+    renegotiate: boolean,
+  ): Promise<void> {
+    if (!this.localAudioStream) return;
+    const existingSenders = pc.getSenders();
+    let added = false;
+    for (const track of this.localAudioStream.getAudioTracks()) {
+      const alreadyAttached = existingSenders.some((s) => s.track?.id === track.id);
+      if (!alreadyAttached) {
+        pc.addTrack(track, this.localAudioStream);
+        added = true;
+      }
+    }
+    if (added && renegotiate && pc.signalingState === 'stable') {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        this.postToAll({
+          v: 1,
+          type: 'rtc-offer',
+          from: this.localId,
+          sdp: offer,
+        });
+      } catch {
+        // Ignore transient renegotiation errors.
+      }
+    }
+  }
+
   dispose(): void {
     if (!this.started) return;
     this.started = false;
@@ -509,6 +628,14 @@ export class PeerMesh {
     this.remotePeers.clear();
 
     this.closePendingHost();
+    if (this.localAudioStream) {
+      for (const track of this.localAudioStream.getTracks()) {
+        track.stop();
+      }
+      this.localAudioStream = null;
+    }
+    this.micEnabled = false;
+    this.remoteAudioStreams.clear();
     for (const timer of this.relayTimers.values()) {
       clearTimeout(timer);
     }
@@ -756,6 +883,25 @@ export class PeerMesh {
     if (connectionId) {
       this.peerConnections.set(connectionId, pc);
     }
+    if (this.localAudioStream) {
+      void this.attachLocalAudioToConnection(pc, connectionId ?? '', false);
+    }
+    pc.ontrack = (event) => {
+      const key = connectionId ?? this.findConnectionId(pc) ?? crypto.randomUUID();
+      const stream = event.streams[0] ?? new MediaStream([event.track]);
+      this.remoteAudioStreams.set(key, stream);
+      this.emitVoice();
+    };
+    pc.onicecandidate = (event) => {
+      if (event.candidate && pc.remoteDescription) {
+        this.postToAll({
+          v: 1,
+          type: 'rtc-ice',
+          from: this.localId,
+          candidate: event.candidate.toJSON(),
+        });
+      }
+    };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         this.removeConnection(pc);
@@ -840,6 +986,52 @@ export class PeerMesh {
       this.removePeerForLink(link);
       this.removePeer(message.from);
       this.emitPresence();
+      return;
+    }
+
+    if (message.type === 'rtc-offer') {
+      const pc = [...this.peerConnections.values()].find(
+        (c) => c.connectionState === 'connected' || c.signalingState === 'stable',
+      );
+      if (pc) {
+        void (async () => {
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(message.sdp));
+            if (this.localAudioStream) {
+              await this.attachLocalAudioToConnection(pc, '', false);
+            }
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            link.send({
+              v: 1,
+              type: 'rtc-answer',
+              from: this.localId,
+              to: message.from,
+              sdp: answer,
+            });
+          } catch {
+            // Ignore renegotiation race.
+          }
+        })();
+      }
+      return;
+    }
+
+    if (message.type === 'rtc-answer') {
+      const pc = [...this.peerConnections.values()].find(
+        (c) => c.signalingState === 'have-local-offer',
+      );
+      if (pc) {
+        void pc.setRemoteDescription(new RTCSessionDescription(message.sdp)).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (message.type === 'rtc-ice') {
+      const pc = [...this.peerConnections.values()].find((c) => Boolean(c.remoteDescription));
+      if (pc) {
+        void pc.addIceCandidate(new RTCIceCandidate(message.candidate)).catch(() => undefined);
+      }
       return;
     }
 
@@ -1084,6 +1276,9 @@ export class PeerMesh {
     for (const [id, candidate] of this.peerConnections) {
       if (candidate === pc) {
         this.peerConnections.delete(id);
+        if (this.remoteAudioStreams.delete(id)) {
+          this.emitVoice();
+        }
         break;
       }
     }
