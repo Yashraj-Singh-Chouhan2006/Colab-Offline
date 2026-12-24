@@ -2928,3 +2928,62 @@ button {
   pointer-events: none;
   user-select: none;
 }
+
+/* --- AI Coding Agent Side Panel --- */
+.agent-panel__context {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  padding: 0.35rem 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.agent-panel__messages {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.65rem 0;
+  min-height: 0;
+}
+
+.agent-msg {
+  padding: 0.6rem 0.75rem;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+}
+
+.agent-msg--user {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.agent-msg__role {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 0.25rem;
+}
+
+.agent-msg__body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.agent-msg__apply {
+  margin-top: 0.5rem;
+  width: 100%;
+}
+
+.agent-panel__composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border-subtle);
+}

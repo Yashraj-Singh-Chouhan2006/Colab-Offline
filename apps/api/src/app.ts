@@ -684,6 +684,76 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     }
   });
 
+  // --- AI Coding Agent Chat (Groq API) ---
+  app.post('/api/v1/ai/agent', async (request, reply) => {
+    const body = request.body as {
+      messages?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      activeFilePath?: string | null;
+      activeFileContent?: string;
+      projectFiles?: string[];
+      groqApiKey?: string;
+      groqModel?: string;
+    };
+    const apiKey = body?.groqApiKey?.trim() || options.groqApiKey || process.env.GROQ_API_KEY;
+    if (!apiKey) {
+      return reply.code(503).send({ error: 'GROQ_API_KEY is not configured' });
+    }
+    const messages = Array.isArray(body?.messages) ? body.messages.slice(-12) : [];
+    if (messages.length === 0) {
+      return reply.code(400).send({ error: 'messages array is required' });
+    }
+
+    const model =
+      body?.groqModel?.trim() || options.groqModel || process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+    const fileList = (body?.projectFiles ?? []).slice(0, 40).join(', ');
+    const activePath = body?.activeFilePath ?? 'none';
+    const activeContent = (body?.activeFileContent ?? '').slice(0, 4000);
+
+    const systemPrompt = [
+      'You are Colab Offline AI, an expert coding agent inside a local-first collaborative IDE.',
+      `Project files: ${fileList || 'none'}`,
+      `Active file: ${activePath}`,
+      activeContent ? `Active file content:\n\`\`\`\n${activeContent}\n\`\`\`` : '',
+      'Be concise and practical. When proposing a full file replacement or edit, include a fenced code block.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          max_tokens: 1024,
+          reasoning_effort: 'low',
+          messages: [{ role: 'system', content: systemPrompt }, ...messages],
+        }),
+      });
+      if (!res.ok) {
+        return reply.code(502).send({ error: `Groq API error (${res.status})` });
+      }
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const replyText = data.choices?.[0]?.message?.content?.trim() || '(No response)';
+      return { reply: replyText };
+    } catch (err) {
+      return reply.code(502).send({
+        error: err instanceof Error ? err.message : 'Agent request failed',
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
   // --- WebRTC Short-Code Signaling Relay (15-min TTL, in-memory) ---
   const collabInvites = new Map<
     string,

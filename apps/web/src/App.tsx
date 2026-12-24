@@ -14,6 +14,7 @@ import {
 } from '@offlinemesh/crdt-engine';
 import { extractFileSymbols, WorkspaceSymbolItem } from './editor/autocomplete';
 import { runPythonInBrowser } from './editor/pythonRunner';
+import { AgentPanel } from './components/AgentPanel';
 import { ConflictJournal } from '@offlinemesh/conflict-engine';
 import { SyncStatusBadge } from './components/SyncStatusBadge';
 import { CodeEditor, CodeEditorHandle, CursorPosition } from './components/CodeEditor';
@@ -155,6 +156,7 @@ export const App: React.FC = () => {
   const [localPersisted, setLocalPersisted] = useState<boolean>(false);
   const [hasLocalError, setHasLocalError] = useState<boolean>(false);
   const [collabOpen, setCollabOpen] = useState<boolean>(true);
+  const [agentOpen, setAgentOpen] = useState<boolean>(false);
   const [mesh, setMesh] = useState<PeerMesh | null>(null);
   const [peerStatus, setPeerStatus] = useState<PeerMeshStatus>(INITIAL_PEER_STATUS);
   const [presence, setPresence] = useState<PresencePeer[]>([]);
@@ -1374,8 +1376,29 @@ export const App: React.FC = () => {
           <ThemePicker themeId={themeId} onChange={setThemeId} />
           <button
             type="button"
+            className={`collab-trigger ${agentOpen ? 'is-active' : ''}`}
+            onClick={() => {
+              setAgentOpen((open) => {
+                const next = !open;
+                if (next) setCollabOpen(false);
+                return next;
+              });
+            }}
+            aria-pressed={agentOpen}
+          >
+            <span className="collab-trigger__icon" aria-hidden="true">✨</span>
+            Agent
+          </button>
+          <button
+            type="button"
             className={`collab-trigger ${collabOpen ? 'is-active' : ''}`}
-            onClick={() => setCollabOpen((open) => !open)}
+            onClick={() => {
+              setCollabOpen((open) => {
+                const next = !open;
+                if (next) setAgentOpen(false);
+                return next;
+              });
+            }}
             aria-pressed={collabOpen}
           >
             <span className="collab-trigger__icon" aria-hidden="true">◎</span>
@@ -1387,7 +1410,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <main className={`workspace-main ${collabOpen ? 'has-collab' : ''} ${sidebarOpen ? '' : 'is-sidebar-collapsed'}`}>
+      <main className={`workspace-main ${collabOpen || agentOpen ? 'has-collab' : ''} ${sidebarOpen ? '' : 'is-sidebar-collapsed'}`}>
         <NavigatorSidebar
           activeTab={navigatorTab}
           sidebarOpen={sidebarOpen}
@@ -1549,6 +1572,25 @@ export const App: React.FC = () => {
           cloudStatus={cloudStatus}
           onCloudConnect={handleCloudConnect}
           onCloudDisconnect={handleCloudDisconnect}
+        />
+        <AgentPanel
+          open={agentOpen}
+          isOnline={isOnline}
+          activeFilePath={activeFile?.path ?? null}
+          activeFileContent={activeSession ? activeSession.text.toString() : ''}
+          projectFiles={files.map((f) => f.path)}
+          groqApiKey={editorSettings.groqApiKey}
+          groqModel={editorSettings.groqModel}
+          onApplyCodeToActiveFile={(code) => {
+            if (!activeSession) return;
+            activeSession.doc.transact(() => {
+              const current = activeSession.text.toString();
+              activeSession.text.delete(0, current.length);
+              activeSession.text.insert(0, code);
+            }, 'ai-agent-apply');
+            appendLog('Agent', `Applied AI edit to ${activeFile?.path ?? 'active file'}.`);
+          }}
+          onClose={() => setAgentOpen(false)}
         />
       </main>
 
