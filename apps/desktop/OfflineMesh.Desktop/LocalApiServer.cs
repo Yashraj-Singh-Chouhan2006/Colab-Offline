@@ -84,6 +84,24 @@ namespace OfflineMesh.Desktop
             new Dictionary<string, List<RelayPeer>>();
         private readonly object _relayLock = new object();
 
+        private sealed class HttpRelayMessage
+        {
+            public long Seq;
+            public string ClientId;
+            public string Data;
+        }
+
+        private sealed class HttpRelayRoom
+        {
+            public readonly List<HttpRelayMessage> Messages = new List<HttpRelayMessage>();
+            public long NextSeq;
+            public DateTime UpdatedAt = DateTime.UtcNow;
+        }
+
+        private readonly Dictionary<string, HttpRelayRoom> _httpRelayRooms =
+            new Dictionary<string, HttpRelayRoom>();
+        private readonly object _httpRelayLock = new object();
+
         public static LocalApiServer TryStart(int port)
         {
             return TryStart(port, null);
@@ -266,6 +284,14 @@ namespace OfflineMesh.Desktop
                     }
 
                     string path = request.Path;
+
+                    // HTTP long-poll relay inbox (works through tunnels/proxies even
+                    // when WebSockets or local DNS are restricted).
+                    if (path.StartsWith("/api/v1/collab/relay-http/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        HandleHttpRelay(stream, request, path);
+                        return;
+                    }
 
                     // WebSocket relay upgrade for cross-device PeerMesh fallback.
                     string upgradeHeader;
@@ -2691,6 +2717,136 @@ namespace OfflineMesh.Desktop
                 }
                 return true;
             }
+        }
+
+        private void HandleHttpRelay(NetworkStream stream, RequestData request, string path)
+        {
+            string tail = path.Substring("/api/v1/collab/relay-http/".Length);
+            string[] segments = tail.Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length < 2)
+            {
+                WriteError(stream, 404, "Relay endpoint not found");
+                return;
+            }
+            string code = Uri.UnescapeDataString(segments[0]).Trim().ToUpperInvariant();
+            string action = Uri.UnescapeDataString(segments[1]).Trim().ToLowerInvariant();
+            if (!Regex.IsMatch(code, "^[A-Z0-9]{6}$"))
+            {
+                WriteError(stream, 400, "Invalid relay room code");
+                return;
+            }
+
+            if (action == "send")
+            {
+                if (!request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteError(stream, 405, "Use POST for relay send");
+                    return;
+                }
+                Dictionary<string, object> body = DeserializeBody(request);
+                if (body == null)
+                {
+                    WriteError(stream, 400, "Invalid JSON body");
+                    return;
+                }
+                string clientId = GetString(body, "clientId").Trim();
+                string data = GetString(body, "data");
+                if (clientId.Length == 0 || data.Length == 0)
+                {
+                    WriteError(stream, 400, "clientId and data are required");
+                    return;
+                }
+                if (data.Length > 2 * 1024 * 1024)
+                {
+                    WriteError(stream, 413, "Relay message is too large");
+                    return;
+                }
+                long seq = 0;
+                lock (_httpRelayLock)
+                {
+                    PruneHttpRelayRoomsLocked();
+                    HttpRelayRoom room;
+                    if (!_httpRelayRooms.TryGetValue(code, out room))
+                    {
+                        room = new HttpRelayRoom();
+                        _httpRelayRooms[code] = room;
+                    }
+                    room.NextSeq += 1;
+                    seq = room.NextSeq;
+                    HttpRelayMessage msg = new HttpRelayMessage();
+                    msg.Seq = seq;
+                    msg.ClientId = clientId;
+                    msg.Data = data;
+                    room.Messages.Add(msg);
+                    room.UpdatedAt = DateTime.UtcNow;
+                    if (room.Messages.Count > 500)
+                    {
+                        room.Messages.RemoveRange(0, room.Messages.Count - 500);
+                    }
+                }
+                Dictionary<string, object> ok = new Dictionary<string, object>();
+                ok["ok"] = true;
+                ok["seq"] = seq;
+                WriteJson(stream, 200, "OK", ok, false);
+                return;
+            }
+
+            if (action == "poll")
+            {
+                if (!request.Method.Equals("GET", StringComparison.OrdinalIgnoreCase))
+                {
+                    WriteError(stream, 405, "Use GET for relay poll");
+                    return;
+                }
+                string clientId = GetQueryParam(request.RawTarget, "clientId") ?? string.Empty;
+                string afterRaw = GetQueryParam(request.RawTarget, "after") ?? "0";
+                long after;
+                long.TryParse(afterRaw, out after);
+                List<Dictionary<string, object>> messages = new List<Dictionary<string, object>>();
+                long nextSeq = 0;
+                lock (_httpRelayLock)
+                {
+                    PruneHttpRelayRoomsLocked();
+                    HttpRelayRoom room;
+                    if (!_httpRelayRooms.TryGetValue(code, out room))
+                    {
+                        room = new HttpRelayRoom();
+                        _httpRelayRooms[code] = room;
+                    }
+                    nextSeq = room.NextSeq;
+                    for (int i = 0; i < room.Messages.Count; i++)
+                    {
+                        HttpRelayMessage msg = room.Messages[i];
+                        if (msg.Seq <= after) continue;
+                        if (msg.ClientId == clientId) continue;
+                        Dictionary<string, object> item = new Dictionary<string, object>();
+                        item["seq"] = msg.Seq;
+                        item["clientId"] = msg.ClientId;
+                        item["data"] = msg.Data;
+                        messages.Add(item);
+                        if (messages.Count >= 120) break;
+                    }
+                }
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["messages"] = messages;
+                payload["nextSeq"] = nextSeq;
+                WriteJson(stream, 200, "OK", payload, false);
+                return;
+            }
+
+            WriteError(stream, 404, "Unknown relay action");
+        }
+
+        private void PruneHttpRelayRoomsLocked()
+        {
+            if (_httpRelayRooms.Count == 0) return;
+            DateTime cutoff = DateTime.UtcNow.AddMinutes(-10);
+            List<string> stale = new List<string>();
+            foreach (KeyValuePair<string, HttpRelayRoom> entry in _httpRelayRooms)
+            {
+                if (entry.Value.UpdatedAt < cutoff) stale.Add(entry.Key);
+            }
+            for (int i = 0; i < stale.Count; i++) _httpRelayRooms.Remove(stale[i]);
         }
 
         private void HandleCollabInvites(NetworkStream stream, RequestData request)

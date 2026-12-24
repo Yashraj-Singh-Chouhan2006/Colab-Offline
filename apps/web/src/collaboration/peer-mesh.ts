@@ -294,8 +294,13 @@ export class PeerMesh {
   private readonly dataChannels = new Map<string, RTCDataChannel>();
   private readonly relaySockets = new Map<string, WebSocket>();
   private readonly relayTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly relayPollers = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout> | null; stopped: boolean; after: number; base: string | undefined }
+  >();
 
   private signalingBase: string = readStoredSignalingBase();
+  private signalingIsOwnTunnel = false;
   private broadcastChannel: BroadcastChannel | null = null;
   private pendingHostPc: RTCPeerConnection | null = null;
   private pendingHostChannel: RTCDataChannel | null = null;
@@ -334,9 +339,10 @@ export class PeerMesh {
     return this.signalingBase;
   }
 
-  setSignalingBase(url: string): void {
+  setSignalingBase(url: string, ownTunnel = false): void {
     const normalized = url.trim().replace(/\/+$/, '') || defaultSignalingBase();
     this.signalingBase = normalized;
+    this.signalingIsOwnTunnel = ownTunnel && normalized.length > 0;
     try {
       window.localStorage.setItem(COLLAB_SERVER_KEY, normalized);
     } catch {
@@ -656,6 +662,12 @@ export class PeerMesh {
       clearTimeout(timer);
     }
     this.relayTimers.clear();
+    for (const poller of this.relayPollers.values()) {
+      poller.stopped = true;
+      if (poller.timer) clearTimeout(poller.timer);
+      poller.timer = null;
+    }
+    this.relayPollers.clear();
     for (const ws of this.relaySockets.values()) {
       try {
         ws.close();
@@ -801,68 +813,109 @@ export class PeerMesh {
     this.relayTimers.set(code, timer);
   }
 
+  /**
+   * Reliable fallback when WebRTC cannot connect directly: HTTP polling relay.
+   * Works through tunnels because desktop signaling requests are proxied via
+   * the local .NET API (which resolves fresh trycloudflare DNS via DoH).
+   */
   private connectRelayLink(code: string): void {
-    if (this.relaySockets.has(code) || typeof WebSocket === 'undefined') return;
-    const wsUrl = toWebSocketUrl(this.signalingBase, `/api/v1/collab/relay/${code}`);
-    if (window.location.protocol === 'https:' && wsUrl.startsWith('ws://') && !/^ws:\/\/(localhost|127\.0\.0\.1)/i.test(wsUrl)) {
-      // Browsers block insecure WebSockets from HTTPS pages; keep waiting for WebRTC.
-      return;
-    }
-    const ws = new WebSocket(wsUrl);
-    this.relaySockets.set(code, ws);
-
+    if (this.relayPollers.has(code)) return;
+    const insideDesktopShell =
+      typeof window !== 'undefined' && window.location.hostname === 'offlinemesh.local';
+    const baseOverride = insideDesktopShell && this.signalingIsOwnTunnel ? LOCAL_API_BASE : undefined;
+    const clientId = this.localId;
+    const poller = {
+      timer: null as ReturnType<typeof setTimeout> | null,
+      stopped: false,
+      after: 0,
+      base: baseOverride,
+    };
+    this.relayPollers.set(code, poller);
     const linkId = `relay:${code}`;
     const link: MeshLink = {
       id: linkId,
       transport: 'webrtc',
       send: (message) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          try {
-            ws.send(JSON.stringify(message));
-          } catch {
-            // Ignore send races.
-          }
-        }
+        if (poller.stopped) return;
+        void this.postHttpRelay(code, clientId, message, baseOverride);
       },
       close: () => {
-        try {
-          ws.close();
-        } catch {
-          // Ignore already-closed socket.
-        }
-        this.relaySockets.delete(code);
+        poller.stopped = true;
+        if (poller.timer) clearTimeout(poller.timer);
+        poller.timer = null;
+        this.relayPollers.delete(code);
         this.links.delete(linkId);
         this.emitPresence();
       },
     };
     this.links.set(linkId, link);
 
-    ws.onopen = () => {
-      this.role = this.role ?? 'guest';
-      this.setState('connected', 'Peer connected (relay)');
-      link.send({
-        v: 1,
-        type: 'hello',
-        from: this.localId,
-        user: this.store.user,
-      });
-      this.sendFullStateTo(link, this.localId);
-    };
-    ws.onmessage = (event) => {
+    // Stored inbox semantics: these messages are delivered even if the other
+    // side joins the room a few seconds (or minutes) later.
+    link.send({ v: 1, type: 'hello', from: clientId, user: this.store.user });
+    this.sendFullStateTo(link, clientId);
+    let relayConnected = false;
+
+    const poll = async (): Promise<void> => {
+      if (poller.stopped || !this.started) return;
       try {
-        this.handleMessage(JSON.parse(String(event.data)) as MeshMessage, link);
+        const res = await this.signalFetch(
+          `/api/v1/collab/relay-http/${encodeURIComponent(code)}/poll?clientId=${encodeURIComponent(
+            clientId,
+          )}&after=${poller.after}`,
+          undefined,
+          baseOverride,
+        );
+        if (res.ok && !poller.stopped) {
+          const data = (await res.json()) as {
+            messages?: Array<{ seq: number; clientId: string; data: string }>;
+            nextSeq?: number;
+          };
+          for (const item of data.messages ?? []) {
+            try {
+              const incoming = JSON.parse(item.data) as MeshMessage;
+              this.handleMessage(incoming, link);
+              if (!relayConnected && incoming && incoming.v === 1 && incoming.type !== 'bye') {
+                relayConnected = true;
+                this.setState('connected', 'Peer connected (relay fallback)');
+              }
+            } catch {
+              // Ignore malformed peer relay payloads.
+            }
+          }
+          if (typeof data.nextSeq === 'number' && data.nextSeq > poller.after) {
+            poller.after = data.nextSeq;
+          }
+        }
       } catch {
-        // Ignore malformed messages.
+        // Retry on transient network/proxy errors.
       }
+      if (poller.stopped || !this.started) return;
+      poller.timer = setTimeout(() => void poll(), 500);
     };
-    ws.onclose = () => {
-      this.relaySockets.delete(code);
-      this.links.delete(linkId);
-      this.removePeerForLink(link);
-      this.emitPresence();
-    };
+    void poll();
   }
 
+  private async postHttpRelay(
+    code: string,
+    clientId: string,
+    message: MeshMessage,
+    baseOverride?: string,
+  ): Promise<void> {
+    try {
+      await this.signalFetch(
+        `/api/v1/collab/relay-http/${encodeURIComponent(code)}/send`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clientId, data: JSON.stringify(message) }),
+        },
+        baseOverride,
+      );
+    } catch {
+      // Poll loop will deliver future messages; ignore transient send errors.
+    }
+  }
   private attachPeerConnection(pc: RTCPeerConnection, id?: string): void {
     const connectionId = id ?? this.findConnectionId(pc);
     if (connectionId) {

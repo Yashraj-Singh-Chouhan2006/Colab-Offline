@@ -119,7 +119,7 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     if (state === 'running' && url) {
       setServerDraft(url);
       if (mesh && mesh.getSignalingBase() !== url) {
-        mesh.setSignalingBase(url);
+        mesh.setSignalingBase(url, true);
       }
     }
   };
@@ -344,7 +344,7 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
           setTunnelState('starting');
           setTunnelMessage('Starting internet tunnel for a cross-city 6-letter code…');
           const publicUrl = await startTunnelAndWait();
-          mesh.setSignalingBase(publicUrl);
+          mesh.setSignalingBase(publicUrl, true);
           setServerDraft(publicUrl);
         } catch (tunnelErr) {
           // Tunnel unavailable (offline/blocked): keep local server, still 6 letters.
@@ -372,7 +372,7 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
         setTunnelMessage('Tunnel expired — starting a fresh internet tunnel…');
         try {
           const publicUrl = await startTunnelAndWait();
-          mesh.setSignalingBase(publicUrl);
+          mesh.setSignalingBase(publicUrl, true);
           setServerDraft(publicUrl);
         } finally {
           setTunnelBusy(false);
