@@ -692,10 +692,13 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       activeFileContent?: string;
       projectFiles?: string[];
       groqApiKey?: string;
+      groqFallbackApiKey?: string;
       groqModel?: string;
     };
     const apiKey = body?.groqApiKey?.trim() || options.groqApiKey || process.env.GROQ_API_KEY;
-    if (!apiKey) {
+    const fallbackKey =
+      body?.groqFallbackApiKey?.trim() || process.env.GROQ_FALLBACK_API_KEY || '';
+    if (!apiKey && !fallbackKey) {
       return reply.code(503).send({ error: 'GROQ_API_KEY is not configured' });
     }
     const messages = Array.isArray(body?.messages) ? body.messages.slice(-12) : [];
@@ -722,21 +725,28 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          max_tokens: 1024,
-          reasoning_effort: 'low',
-          messages: [{ role: 'system', content: systemPrompt }, ...messages],
-        }),
-      });
+      const callAgent = async (key: string) =>
+        fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            model,
+            temperature: 0.2,
+            max_tokens: 1024,
+            reasoning_effort: 'low',
+            messages: [{ role: 'system', content: systemPrompt }, ...messages],
+          }),
+        });
+
+      const primaryKey = apiKey || fallbackKey;
+      let res = await callAgent(primaryKey);
+      if (res.status === 429 && fallbackKey && fallbackKey !== primaryKey) {
+        res = await callAgent(fallbackKey);
+      }
       if (!res.ok) {
         return reply.code(502).send({ error: `Groq API error (${res.status})` });
       }

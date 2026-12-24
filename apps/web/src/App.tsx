@@ -94,6 +94,7 @@ const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   typingEffects: true,
   autoRecommend: true,
   groqApiKey: '',
+  groqFallbackApiKey: '',
   groqModel: 'openai/gpt-oss-20b',
 };
 
@@ -1576,6 +1577,7 @@ export const App: React.FC = () => {
           activeFileContent={activeSession ? activeSession.text.toString() : ''}
           projectFiles={files.map((f) => f.path)}
           groqApiKey={editorSettings.groqApiKey}
+          groqFallbackApiKey={editorSettings.groqFallbackApiKey}
           groqModel={editorSettings.groqModel}
           onApplyCodeToActiveFile={(code) => {
             if (!activeSession) return;

@@ -9,6 +9,7 @@ export interface EditorSettings {
   typingEffects: boolean;
   autoRecommend: boolean;
   groqApiKey: string;
+  groqFallbackApiKey: string;
   groqModel: string;
 }
 
@@ -126,6 +127,16 @@ export const EditorSettingsModal: React.FC<EditorSettingsModalProps> = ({
               placeholder="gsk_..."
               value={settings.groqApiKey}
               onChange={(e) => onUpdateSettings({ groqApiKey: e.target.value })}
+            />
+          </label>
+
+          <label className="settings-row">
+            <span>Backup Groq API Key (on 429)</span>
+            <input
+              type="password"
+              placeholder="gsk_..."
+              value={settings.groqFallbackApiKey}
+              onChange={(e) => onUpdateSettings({ groqFallbackApiKey: e.target.value })}
             />
           </label>
 

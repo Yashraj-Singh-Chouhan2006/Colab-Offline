@@ -13,6 +13,7 @@ export interface AgentPanelProps {
   activeFileContent: string;
   projectFiles: string[];
   groqApiKey?: string;
+  groqFallbackApiKey?: string;
   groqModel?: string;
   onApplyCodeToActiveFile: (code: string) => void;
   onClose: () => void;
@@ -30,6 +31,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   activeFileContent,
   projectFiles,
   groqApiKey,
+  groqFallbackApiKey,
   groqModel,
   onApplyCodeToActiveFile,
   onClose,
@@ -80,6 +82,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           activeFileContent,
           projectFiles,
           groqApiKey: groqApiKey?.trim() || undefined,
+          groqFallbackApiKey: groqFallbackApiKey?.trim() || undefined,
           groqModel: groqModel || undefined,
         }),
       });
