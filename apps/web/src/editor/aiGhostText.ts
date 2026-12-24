@@ -44,7 +44,10 @@ const ghostTextField = StateField.define<GhostSuggestion | null>({
         return effect.value;
       }
     }
-    if (tr.docChanged || tr.selection) {
+    if (tr.docChanged) {
+      return null;
+    }
+    if (tr.selection && value && tr.selection.main.head !== value.pos) {
       return null;
     }
     return value;
@@ -144,7 +147,7 @@ export function createAiGhostTextExtension(
 
         if (prefix.trim().length < 2) return;
 
-        // Show instant local ghost suggestion immediately if one matches.
+        // Schedule instant local ghost suggestion outside CodeMirror's update cycle.
         const line = view.state.doc.lineAt(pos);
         const localFallback = computeInlineSuggestion(
           filePath,
@@ -154,7 +157,7 @@ export function createAiGhostTextExtension(
           line.number - 1,
         );
         if (localFallback) {
-          dispatchGhost(view, pos, localFallback);
+          queueMicrotask(() => dispatchGhost(view, pos, localFallback));
         }
 
         const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
