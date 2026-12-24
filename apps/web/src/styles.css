@@ -3036,3 +3036,184 @@ button {
   padding: 0.5rem;
   font-size: 0.78rem;
 }
+
+/* --- Medical Sync Capsule Pop-up & Powder-Paste Animations --- */
+.med-capsule-dock {
+  position: fixed;
+  right: 24px;
+  bottom: 42px;
+  z-index: 60;
+  animation: medCapsuleFloat 2.6s ease-in-out infinite;
+}
+
+.med-capsule-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 168px;
+  height: 48px;
+  padding: 0 20px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  overflow: hidden;
+  cursor: pointer;
+  background: transparent;
+  box-shadow: 0 12px 30px rgba(14, 165, 233, 0.35), 0 4px 14px rgba(244, 63, 94, 0.25);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.med-capsule-pill:hover {
+  transform: translateY(-2px) scale(1.03);
+  box-shadow: 0 16px 36px rgba(14, 165, 233, 0.48), 0 6px 18px rgba(244, 63, 94, 0.35);
+}
+
+.med-capsule-pill__left,
+.med-capsule-pill__right {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 50%;
+}
+
+.med-capsule-pill__left {
+  left: 0;
+  background: linear-gradient(135deg, #0284c7, #38bdf8);
+}
+
+.med-capsule-pill__right {
+  right: 0;
+  background: linear-gradient(135deg, #e11d48, #fb7185);
+}
+
+.med-capsule-pill__gloss {
+  position: absolute;
+  top: 4px;
+  left: 12px;
+  right: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.42), rgba(255, 255, 255, 0));
+  pointer-events: none;
+}
+
+.med-capsule-pill__label {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.med-capsule-pill__label strong {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.65);
+  font-size: 11px;
+}
+
+.sync-capsule--open {
+  position: relative;
+  overflow: hidden;
+  animation: medCapsulePopIn 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.med-capsule-split {
+  position: relative;
+  height: 36px;
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.med-capsule-split__half {
+  width: 54px;
+  height: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.med-capsule-split__half--left {
+  border-radius: 999px 0 0 999px;
+  background: linear-gradient(135deg, #0284c7, #38bdf8);
+  animation: capsuleSplitLeft 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.med-capsule-split__half--right {
+  border-radius: 0 999px 999px 0;
+  background: linear-gradient(135deg, #e11d48, #fb7185);
+  animation: capsuleSplitRight 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.med-capsule-powder {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  width: 120px;
+  height: 44px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.med-capsule-powder__grain {
+  position: absolute;
+  top: 0;
+  left: calc(10% + (var(--grain-i) * 6%));
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: radial-gradient(circle, #fde047 0%, #38bdf8 70%, transparent 100%);
+  opacity: 0;
+  animation: powderPour 1.1s ease-out infinite;
+  animation-delay: calc(var(--grain-i) * 0.06s);
+}
+
+.conflict-card--pasting {
+  animation: powderPaste 0.52s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.conflict-card--pasting .conflict-card__powder-target pre {
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.7), 0 0 24px rgba(250, 204, 21, 0.45);
+}
+
+@keyframes medCapsuleFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+
+@keyframes medCapsulePopIn {
+  from { opacity: 0; transform: translateY(12px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes capsuleSplitLeft {
+  0% { transform: translateX(0) rotate(0deg); }
+  100% { transform: translateX(-22px) rotate(-14deg); }
+}
+
+@keyframes capsuleSplitRight {
+  0% { transform: translateX(0) rotate(0deg); }
+  100% { transform: translateX(22px) rotate(14deg); }
+}
+
+@keyframes powderPour {
+  0% { opacity: 0; transform: translateY(-4px) scale(0.5); }
+  30% { opacity: 0.95; }
+  100% { opacity: 0; transform: translateY(34px) scale(1.15); }
+}
+
+@keyframes powderPaste {
+  0% { opacity: 1; transform: scale(1); filter: brightness(1); }
+  45% { opacity: 0.95; transform: scale(1.015); filter: brightness(1.35); }
+  100% { opacity: 0; transform: translateY(-10px) scale(0.94); filter: brightness(1.6); }
+}
