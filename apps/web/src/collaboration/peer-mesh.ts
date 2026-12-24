@@ -44,6 +44,8 @@ interface MeshLink {
   id: string;
   transport: 'local-tab' | 'webrtc';
   peerId?: string;
+  /** All remote peer ids known on this link (a relay room link is shared by 2+ peers). */
+  peerIds?: Set<string>;
   send: (message: MeshMessage) => void;
   close: () => void;
 }
@@ -304,6 +306,7 @@ export class PeerMesh {
   private broadcastChannel: BroadcastChannel | null = null;
   private pendingHostPc: RTCPeerConnection | null = null;
   private pendingHostChannel: RTCDataChannel | null = null;
+  private activeHostCode: string | null = null;
   private answerPollTimer: ReturnType<typeof setInterval> | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private mode: PeerNetworkMode;
@@ -434,6 +437,10 @@ export class PeerMesh {
   async createHostInvite(_offlineOnly = false): Promise<string> {
     void _offlineOnly;
     this.role = 'host';
+    if (this.activeHostCode) {
+      this.closeRelayLink(this.activeHostCode);
+      this.activeHostCode = null;
+    }
     this.closePendingHost();
     this.setState('waiting', 'Waiting for a guest answer');
 
@@ -485,6 +492,7 @@ export class PeerMesh {
       this.closePendingHost();
       throw new Error('Signaling server returned an invalid host code (expected 6 letters).');
     }
+    this.activeHostCode = normalizedCode;
     this.startAnswerPolling(normalizedCode, pc);
     this.scheduleRelayFallback(normalizedCode, pc);
     return normalizedCode;
@@ -501,6 +509,8 @@ export class PeerMesh {
       }
       this.pendingHostPc = null;
       this.pendingHostChannel = null;
+      this.closeRelayLink(normalized);
+      if (this.activeHostCode === normalized) this.activeHostCode = null;
       const res = await this.signalFetch(`/api/v1/collab/invites/${normalized}`, {
         method: 'DELETE',
       });
@@ -804,10 +814,10 @@ export class PeerMesh {
     const timer = setTimeout(() => {
       this.relayTimers.delete(code);
       if (!this.started) return;
-      // If WebRTC data channel is already open, no relay needed.
-      if (this.dataChannels.size > 0 && pc.connectionState === 'connected') {
-        return;
-      }
+      // Always join the HTTP relay room, even if WebRTC is already connected:
+      // the relay room is what lets 3+ participants join the same invite and
+      // keeps offline edits recoverable.
+      void pc;
       this.connectRelayLink(code);
     }, 2000);
     this.relayTimers.set(code, timer);
@@ -837,7 +847,9 @@ export class PeerMesh {
       transport: 'webrtc',
       send: (message) => {
         if (poller.stopped) return;
-        void this.postHttpRelay(code, clientId, message, baseOverride);
+        void this.postHttpRelay(code, clientId, message, baseOverride).then((ok) => {
+          if (!ok) resyncNeeded = true;
+        });
       },
       close: () => {
         poller.stopped = true;
@@ -855,9 +867,15 @@ export class PeerMesh {
     link.send({ v: 1, type: 'hello', from: clientId, user: this.store.user });
     this.sendFullStateTo(link, clientId);
     let relayConnected = false;
+    let resyncNeeded = false;
+    const sendHelloAndState = (): void => {
+      link.send({ v: 1, type: 'hello', from: clientId, user: this.store.user });
+      this.sendFullStateTo(link, clientId);
+    };
 
     const poll = async (): Promise<void> => {
       if (poller.stopped || !this.started) return;
+      let pollOk = false;
       try {
         const res = await this.signalFetch(
           `/api/v1/collab/relay-http/${encodeURIComponent(code)}/poll?clientId=${encodeURIComponent(
@@ -867,6 +885,7 @@ export class PeerMesh {
           baseOverride,
         );
         if (res.ok && !poller.stopped) {
+          pollOk = true;
           const data = (await res.json()) as {
             messages?: Array<{ seq: number; clientId: string; data: string }>;
             nextSeq?: number;
@@ -886,9 +905,19 @@ export class PeerMesh {
           if (typeof data.nextSeq === 'number' && data.nextSeq > poller.after) {
             poller.after = data.nextSeq;
           }
+        } else {
+          resyncNeeded = true;
         }
       } catch {
-        // Retry on transient network/proxy errors.
+        // Network dropped or proxy unavailable: retry and resync when back.
+        resyncNeeded = true;
+      }
+      // After any failed send/poll (offline period, dropped connection),
+      // resend the full Yjs doc state once the link is healthy again. This is
+      // what restores edits made while disconnected.
+      if (pollOk && resyncNeeded && !poller.stopped) {
+        resyncNeeded = false;
+        sendHelloAndState();
       }
       if (poller.stopped || !this.started) return;
       poller.timer = setTimeout(() => void poll(), 500);
@@ -896,14 +925,31 @@ export class PeerMesh {
     void poll();
   }
 
+  private closeRelayLink(code: string): void {
+    const poller = this.relayPollers.get(code);
+    if (poller) {
+      poller.stopped = true;
+      if (poller.timer) clearTimeout(poller.timer);
+      poller.timer = null;
+      this.relayPollers.delete(code);
+    }
+    const linkId = `relay:${code}`;
+    const link = this.links.get(linkId);
+    if (link) {
+      this.links.delete(linkId);
+      this.removePeerForLink(link);
+      this.emitPresence();
+    }
+  }
+
   private async postHttpRelay(
     code: string,
     clientId: string,
     message: MeshMessage,
     baseOverride?: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
-      await this.signalFetch(
+      const res = await this.signalFetch(
         `/api/v1/collab/relay-http/${encodeURIComponent(code)}/send`,
         {
           method: 'POST',
@@ -912,8 +958,9 @@ export class PeerMesh {
         },
         baseOverride,
       );
+      return res.ok;
     } catch {
-      // Poll loop will deliver future messages; ignore transient send errors.
+      return false;
     }
   }
   private attachPeerConnection(pc: RTCPeerConnection, id?: string): void {
@@ -1002,14 +1049,19 @@ export class PeerMesh {
     if (message.from === this.localId) return;
 
     if (message.type === 'bye') {
-      this.removePeerForLink(link);
+      if (link.peerIds) link.peerIds.delete(message.from);
       this.removePeer(message.from);
+      if (!link.peerIds || link.peerIds.size === 0) {
+        this.removePeerForLink(link);
+      }
       this.emitPresence();
       return;
     }
 
     if (message.type === 'hello' || message.type === 'hello-ack') {
       link.peerId = message.from;
+      if (!link.peerIds) link.peerIds = new Set();
+      link.peerIds.add(message.from);
       this.ensureRemotePeer(message.from, message.user);
       if (message.type === 'hello') {
         link.send({
@@ -1125,11 +1177,15 @@ export class PeerMesh {
   }
 
   private removePeerForLink(link: MeshLink): void {
-    if (!link.peerId) return;
-    const stillConnected = Array.from(this.links.values()).some(
-      (candidate) => candidate !== link && candidate.peerId === link.peerId,
-    );
-    if (!stillConnected) this.removePeer(link.peerId);
+    const ids: string[] = link.peerIds ? Array.from(link.peerIds) : link.peerId ? [link.peerId] : [];
+    for (const peerId of ids) {
+      const stillConnected = Array.from(this.links.values()).some(
+        (candidate) =>
+          candidate !== link &&
+          (candidate.peerIds?.has(peerId) || candidate.peerId === peerId),
+      );
+      if (!stillConnected) this.removePeer(peerId);
+    }
   }
 
   private applyAllRemoteAwareness(
