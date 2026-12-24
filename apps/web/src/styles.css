@@ -2994,3 +2994,45 @@ button {
   min-height: 0;
   overflow: hidden;
 }
+
+/* --- Offline Sync Capsule (Conflict Review) --- */
+.sync-capsule {
+  border-top: 2px solid var(--accent);
+  background: var(--surface);
+  padding: 0.85rem 1rem;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.sync-capsule__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.65rem;
+}
+
+.sync-capsule__header h2 {
+  margin: 0.2rem 0 0;
+  font-size: 0.95rem;
+}
+
+.sync-capsule__badge {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent);
+}
+
+.conflict-card__snapshots pre {
+  max-height: 120px;
+  overflow: auto;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 0.5rem;
+  font-size: 0.78rem;
+}

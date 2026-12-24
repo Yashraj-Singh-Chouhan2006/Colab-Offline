@@ -23,10 +23,21 @@ export interface PeerMeshStatus {
   message: string;
 }
 
+export interface PeerDivergenceEvent {
+  docName: string;
+  fileId: string;
+  peerId: string;
+  peerName: string;
+  localContent: string;
+  remoteContent: string;
+  mergedContent: string;
+}
+
 export interface PeerMeshOptions {
   mode?: PeerNetworkMode;
   onPresence?: (peers: PeerPresence[]) => void;
   onStatus?: (status: PeerMeshStatus) => void;
+  onDivergence?: (event: PeerDivergenceEvent) => boolean;
 }
 
 interface RemoteAwarenessEntry {
@@ -238,12 +249,14 @@ export class PeerMesh {
 
   private readonly onPresence?: (peers: PeerPresence[]) => void;
   private readonly onStatus?: (status: PeerMeshStatus) => void;
+  private readonly onDivergence?: (event: PeerDivergenceEvent) => boolean;
 
   constructor(store: WorkspaceStore, options: PeerMeshOptions = {}) {
     this.store = store;
     this.mode = options.mode ?? 'lan';
     this.onPresence = options.onPresence;
     this.onStatus = options.onStatus;
+    this.onDivergence = options.onDivergence;
   }
 
   getLocalId(): string {
@@ -835,6 +848,38 @@ export class PeerMesh {
         pending.push(update);
         this.pendingUpdates.set(message.docName, pending);
         return;
+      }
+      if (message.type === 'doc-full' && this.onDivergence) {
+        const fileMatch = /:file:([^:]+)$/.exec(message.docName);
+        if (fileMatch) {
+          const localContent = doc.getText('content').toString();
+          const remoteDoc = new Y.Doc();
+          Y.applyUpdate(remoteDoc, update);
+          const remoteContent = remoteDoc.getText('content').toString();
+          remoteDoc.destroy();
+
+          if (localContent.trim() && remoteContent.trim() && localContent !== remoteContent) {
+            const mergedDoc = new Y.Doc();
+            Y.applyUpdate(mergedDoc, Y.encodeStateAsUpdate(doc));
+            Y.applyUpdate(mergedDoc, update);
+            const mergedContent = mergedDoc.getText('content').toString();
+            mergedDoc.destroy();
+
+            const peerName = this.remotePeers.get(message.from)?.user.name ?? 'Remote Peer';
+            const held = this.onDivergence({
+              docName: message.docName,
+              fileId: fileMatch[1],
+              peerId: message.from,
+              peerName,
+              localContent,
+              remoteContent,
+              mergedContent,
+            });
+            if (held) {
+              return;
+            }
+          }
+        }
       }
       try {
         Y.applyUpdate(doc, update, this.store.remoteOrigin);

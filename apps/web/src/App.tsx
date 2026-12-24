@@ -329,6 +329,26 @@ export const App: React.FC = () => {
   useEffect(() => {
     const peerMesh = new PeerMesh(workspaceStore, {
       onStatus: setPeerStatus,
+      onDivergence: (ev) => {
+        journal.recordConflict({
+          projectId: DEMO_PROJECT_ID,
+          fileId: ev.fileId,
+          conflictKind: 'text_overlap',
+          bundle: {
+            baseContent: ev.localContent,
+            localContent: ev.localContent,
+            remoteContent: ev.remoteContent,
+            mergedContent: ev.mergedContent,
+          },
+          evidence: [`Incoming offline changes from ${ev.peerName}`],
+        });
+        setConflictRevision((r) => r + 1);
+        appendLog(
+          'Sync Capsule',
+          `Held incoming changes from ${ev.peerName} for review instead of silently merging.`,
+        );
+        return true;
+      },
     });
     peerMesh.start();
     setMesh(peerMesh);
@@ -421,7 +441,11 @@ export const App: React.FC = () => {
     };
   }, [activeSession]);
 
-  const conflicts = journal.listByProject(DEMO_PROJECT_ID);
+  const [conflictRevision, setConflictRevision] = useState(0);
+  const conflicts = useMemo(
+    () => journal.listByProject(DEMO_PROJECT_ID),
+    [journal, conflictRevision],
+  );
   const syncState: SyncState = deriveSyncState({
     isOnline,
     hasLocalError,
@@ -1537,8 +1561,34 @@ export const App: React.FC = () => {
 
           <ConflictPanel
             conflicts={conflicts}
+            files={files}
             getSnapshot={(ref) => journal.getSnapshot(ref)}
-            onResolve={(id, strategy) => journal.resolveConflict(id, strategy, DEMO_USER_ID)}
+            onResolve={(id, strategy) => {
+              const record = journal.getRecord(id);
+              if (record) {
+                const session = workspaceStore.getSession(record.fileId);
+                const local = journal.getSnapshot(record.localContentRef) ?? '';
+                const remote = journal.getSnapshot(record.remoteContentRef) ?? '';
+                const merged = journal.getSnapshot(record.mergedContentRef ?? '') ?? remote;
+                if (session && strategy !== 'keep_local') {
+                  let nextContent = local;
+                  if (strategy === 'keep_remote') {
+                    nextContent = remote;
+                  } else if (strategy === 'keep_both') {
+                    nextContent = `${local}\n\n# --- Incoming offline changes ---\n${remote}`;
+                  } else if (strategy === 'manual_merge') {
+                    nextContent = merged;
+                  }
+                  session.doc.transact(() => {
+                    const len = session.text.length;
+                    session.text.delete(0, len);
+                    session.text.insert(0, nextContent);
+                  }, 'conflict-capsule-resolve');
+                }
+              }
+              journal.resolveConflict(id, strategy, DEMO_USER_ID);
+              setConflictRevision((r) => r + 1);
+            }}
           />
 
           <WorkbenchPanel
