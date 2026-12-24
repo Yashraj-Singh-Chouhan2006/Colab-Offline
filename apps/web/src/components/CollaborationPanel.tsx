@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CloudCollabConfig, CloudCollabStatus } from '../collaboration/cloud-collab';
 import {
   PeerMesh,
@@ -101,6 +101,9 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
   const [tunnelUrl, setTunnelUrl] = useState<string>('');
   const [tunnelMessage, setTunnelMessage] = useState<string>('');
   const [tunnelBusy, setTunnelBusy] = useState<boolean>(false);
+  const autoRejoinAttemptedRef = useRef(false);
+  const autoRejoinFailedRef = useRef(false);
+  const autoRejoinInFlightRef = useRef(false);
   const isLocalDesktopHost =
     window.location.hostname === 'offlinemesh.local' ||
     window.location.hostname === 'localhost' ||
@@ -249,43 +252,91 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
 
   useEffect(() => {
     if (!open || !mesh) return;
+
+    const clearPendingJoin = (): void => {
+      try {
+        window.sessionStorage.removeItem('offlinemesh.pendingJoin');
+      } catch {
+        // Ignore.
+      }
+    };
+
+    const readPendingJoin = (): string | null => {
+      try {
+        const stored = window.sessionStorage.getItem('offlinemesh.pendingJoin')?.trim().toUpperCase();
+        return stored && /^[A-Z]{6}$/.test(stored) ? stored : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const autoJoin = (candidate: string): void => {
+      if (autoRejoinInFlightRef.current) return;
+      autoRejoinInFlightRef.current = true;
+      autoRejoinAttemptedRef.current = true;
+      setRole('guest');
+      setJoinInvite(candidate);
+      setBusy(true);
+      setError('');
+      Promise.resolve()
+        .then(() => mesh.acceptInvite(candidate))
+        .then(() => {
+          autoRejoinFailedRef.current = false;
+        })
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          setError(message);
+          // Transient failures (offline reload, temporary network drop) keep the
+          // room stored so the 'online' listener below can retry. Permanent
+          // failures (expired/revoked/invalid code) forget it.
+          const transient =
+            /could not reach|failed to fetch|network|offline|timed? out|timeout|abort|load failed/i.test(
+              message,
+            );
+          if (transient) {
+            autoRejoinFailedRef.current = true;
+          } else {
+            autoRejoinFailedRef.current = false;
+            clearPendingJoin();
+          }
+        })
+        .finally(() => {
+          autoRejoinInFlightRef.current = false;
+          setBusy(false);
+        });
+    };
+
     const params = new URLSearchParams(window.location.search);
     const joinParam = params.get('join')?.trim().toUpperCase();
-    let candidate: string | null = null;
     if (joinParam && /^[A-Z]{6}$/.test(joinParam)) {
-      candidate = joinParam;
       try {
         window.sessionStorage.setItem('offlinemesh.pendingJoin', joinParam);
       } catch {
         // Storage may be unavailable.
       }
       window.history.replaceState({}, '', window.location.pathname);
-    } else {
-      // After a reload while offline/online, auto-rejoin the same room so
+      autoJoin(joinParam);
+    } else if (!autoRejoinAttemptedRef.current) {
+      // After a reload while offline/online, auto-rejoin the same room once so
       // pending browser edits reconnect without re-entering the link.
-      try {
-        const stored = window.sessionStorage.getItem('offlinemesh.pendingJoin')?.trim().toUpperCase();
-        if (stored && /^[A-Z]{6}$/.test(stored)) candidate = stored;
-      } catch {
-        // Storage may be unavailable.
-      }
+      const stored = readPendingJoin();
+      if (stored) autoJoin(stored);
     }
-    if (candidate) {
-      setRole('guest');
-      setJoinInvite(candidate);
-      setBusy(true);
-      mesh
-        .acceptInvite(candidate)
-        .catch((err) => {
-          setError(err instanceof Error ? err.message : String(err));
-          try {
-            window.sessionStorage.removeItem('offlinemesh.pendingJoin');
-          } catch {
-            // Ignore.
-          }
-        })
-        .finally(() => setBusy(false));
+
+    const handleOnline = (): void => {
+      if (!autoRejoinFailedRef.current || autoRejoinInFlightRef.current) return;
+      const pending = readPendingJoin();
+      if (pending) autoJoin(pending);
+    };
+    window.addEventListener('online', handleOnline);
+    // If the panel was closed when connectivity came back, retry on reopen.
+    if (autoRejoinFailedRef.current && navigator.onLine && !autoRejoinInFlightRef.current) {
+      const pending = readPendingJoin();
+      if (pending) autoJoin(pending);
     }
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
   }, [mesh, open]);
 
   if (!open) return null;
@@ -493,6 +544,8 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     setError('');
     try {
       await mesh.acceptInvite(joinInvite);
+      autoRejoinAttemptedRef.current = true;
+      autoRejoinFailedRef.current = false;
       if (normalizedJoinCode) {
         try {
           window.sessionStorage.setItem('offlinemesh.pendingJoin', normalizedJoinCode);

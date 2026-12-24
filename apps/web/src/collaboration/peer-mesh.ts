@@ -882,7 +882,7 @@ export class PeerMesh {
 
     const sendHelloAndState = (): void => {
       link.send({ v: 1, type: 'hello', from: clientId, user: this.store.user });
-      this.sendFullStateTo(link, clientId);
+      this.sendFullStateTo(link);
     };
 
     // Stored inbox semantics: these messages are delivered even if the other
@@ -908,11 +908,16 @@ export class PeerMesh {
             messages?: Array<{ seq: number; clientId: string; data: string }>;
             nextSeq?: number;
           };
-          for (const item of data.messages ?? []) {
+          const incoming = data.messages ?? [];
+          let highestSeq = poller.after;
+          for (const item of incoming) {
+            if (typeof item.seq === 'number' && item.seq > highestSeq) {
+              highestSeq = item.seq;
+            }
             try {
-              const incoming = JSON.parse(item.data) as MeshMessage;
-              this.handleMessage(incoming, link);
-              if (!relayConnected && incoming && incoming.v === 1 && incoming.type !== 'bye') {
+              const parsed = JSON.parse(item.data) as MeshMessage;
+              this.handleMessage(parsed, link);
+              if (!relayConnected && parsed && parsed.v === 1 && parsed.type !== 'bye') {
                 relayConnected = true;
                 this.setState('connected', 'Peer connected (relay fallback)');
               }
@@ -920,7 +925,12 @@ export class PeerMesh {
               // Ignore malformed peer relay payloads.
             }
           }
-          if (typeof data.nextSeq === 'number' && data.nextSeq > poller.after) {
+          if (incoming.length > 0) {
+            // Advance only past what was actually delivered. Servers cap each
+            // poll page (120 messages), so jumping straight to nextSeq could
+            // skip messages that are still queued.
+            poller.after = highestSeq;
+          } else if (typeof data.nextSeq === 'number' && data.nextSeq > poller.after) {
             poller.after = data.nextSeq;
           }
         } else {
@@ -1066,7 +1076,7 @@ export class PeerMesh {
         from: this.localId,
         user: this.store.user,
       });
-      this.sendFullStateTo(link, this.localId);
+      this.sendFullStateTo(link);
     };
     channel.onmessage = (event) => {
       try {
@@ -1170,7 +1180,8 @@ export class PeerMesh {
     }
   }
 
-  private sendFullStateTo(link: MeshLink, to: string): void {
+  /** Sends the full Yjs state to every peer on the link, or only to `to` when given. */
+  private sendFullStateTo(link: MeshLink, to?: string): void {
     for (const [docName, doc] of this.docs) {
       const update = Y.encodeStateAsUpdate(doc);
       link.send({

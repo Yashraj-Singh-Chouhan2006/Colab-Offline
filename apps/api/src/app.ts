@@ -792,6 +792,95 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
     return { ok: true, revoked: true };
   });
 
+  // --- HTTP polling relay inbox for PeerMesh (works through tunnels/proxies) ---
+  // Mirrors the desktop LocalApiServer relay so a deployed OfflineMesh API can
+  // act as a shared relay server for peers whose WebRTC path is blocked.
+  interface HttpRelayMessage {
+    seq: number;
+    clientId: string;
+    data: string;
+  }
+  interface HttpRelayRoom {
+    nextSeq: number;
+    messages: HttpRelayMessage[];
+    updatedAt: number;
+  }
+  const HTTP_RELAY_MAX_MESSAGES = 500;
+  const HTTP_RELAY_PAGE_SIZE = 120;
+  const HTTP_RELAY_MAX_BYTES = 2 * 1024 * 1024;
+  const httpRelayRooms = new Map<string, HttpRelayRoom>();
+  const pruneHttpRelayRooms = () => {
+    const cutoff = Date.now() - 10 * 60_000;
+    for (const [key, room] of httpRelayRooms) {
+      if (room.updatedAt < cutoff) httpRelayRooms.delete(key);
+    }
+  };
+  const getHttpRelayRoom = (code: string): HttpRelayRoom => {
+    let room = httpRelayRooms.get(code);
+    if (!room) {
+      room = { nextSeq: 0, messages: [], updatedAt: Date.now() };
+      httpRelayRooms.set(code, room);
+    }
+    return room;
+  };
+  const relayRouteOptions = {
+    bodyLimit: HTTP_RELAY_MAX_BYTES + 4096,
+    config: { rateLimit: { max: 1200, timeWindow: '1 minute' } },
+  };
+
+  app.post('/api/v1/collab/relay-http/:code/send', relayRouteOptions, async (request, reply) => {
+    pruneHttpRelayRooms();
+    const code = String((request.params as { code?: string }).code ?? '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{6}$/.test(code)) {
+      return reply.code(400).send({ error: 'Invalid relay room code' });
+    }
+    const body = request.body as { clientId?: unknown; data?: unknown } | undefined;
+    const clientId = typeof body?.clientId === 'string' ? body.clientId.trim() : '';
+    const data = typeof body?.data === 'string' ? body.data : '';
+    if (!clientId || !data) {
+      return reply.code(400).send({ error: 'clientId and data are required' });
+    }
+    if (data.length > HTTP_RELAY_MAX_BYTES) {
+      return reply.code(413).send({ error: 'Relay message is too large' });
+    }
+    const room = getHttpRelayRoom(code);
+    room.nextSeq += 1;
+    const seq = room.nextSeq;
+    room.messages.push({ seq, clientId, data });
+    room.updatedAt = Date.now();
+    if (room.messages.length > HTTP_RELAY_MAX_MESSAGES) {
+      room.messages.splice(0, room.messages.length - HTTP_RELAY_MAX_MESSAGES);
+    }
+    return { ok: true, seq };
+  });
+
+  app.get('/api/v1/collab/relay-http/:code/poll', relayRouteOptions, async (request, reply) => {
+    pruneHttpRelayRooms();
+    const code = String((request.params as { code?: string }).code ?? '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{6}$/.test(code)) {
+      return reply.code(400).send({ error: 'Invalid relay room code' });
+    }
+    const query = request.query as { clientId?: string; after?: string } | undefined;
+    const clientId = typeof query?.clientId === 'string' ? query.clientId : '';
+    const parsedAfter = Number.parseInt(typeof query?.after === 'string' ? query.after : '0', 10);
+    const after = Number.isFinite(parsedAfter) && parsedAfter > 0 ? parsedAfter : 0;
+    const room = getHttpRelayRoom(code);
+    const messages: HttpRelayMessage[] = [];
+    let nextSeq = room.nextSeq;
+    for (const msg of room.messages) {
+      if (msg.seq <= after) continue;
+      if (msg.clientId === clientId) continue;
+      messages.push({ seq: msg.seq, clientId: msg.clientId, data: msg.data });
+      if (messages.length >= HTTP_RELAY_PAGE_SIZE) {
+        // Resume from the last delivered message; the rest of the backlog must
+        // not be skipped on the next poll.
+        nextSeq = msg.seq;
+        break;
+      }
+    }
+    return { messages, nextSeq };
+  });
+
   // --- LAN IP Discovery for Cross-Device Invite Links ---
   app.get('/api/v1/network/info', async (request) => {
     const nets = os.networkInterfaces();

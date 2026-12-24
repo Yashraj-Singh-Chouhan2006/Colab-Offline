@@ -2824,7 +2824,14 @@ namespace OfflineMesh.Desktop
                         item["clientId"] = msg.ClientId;
                         item["data"] = msg.Data;
                         messages.Add(item);
-                        if (messages.Count >= 120) break;
+                        if (messages.Count >= 120)
+                        {
+                            // More messages may still be queued: report the last
+                            // delivered seq so the next poll resumes here instead
+                            // of skipping the rest of the backlog.
+                            nextSeq = msg.Seq;
+                            break;
+                        }
                     }
                 }
                 Dictionary<string, object> payload = new Dictionary<string, object>();
