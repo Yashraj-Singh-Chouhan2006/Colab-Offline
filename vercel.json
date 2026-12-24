@@ -6,7 +6,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://colab-offline-api.onrender.com/api/$1"
+      "destination": "https://colab-offline.onrender.com/api/$1"
     }
   ]
 }
