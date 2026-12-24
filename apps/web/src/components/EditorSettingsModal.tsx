@@ -150,7 +150,7 @@ export const EditorSettingsModal: React.FC<EditorSettingsModalProps> = ({
           </label>
 
           <label className="settings-row">
-            <span>Groq API Key (AI Ghost Text)</span>
+            <span>Groq API Key (optional override)</span>
             <input
               type="password"
               placeholder="gsk_..."
@@ -170,6 +170,11 @@ export const EditorSettingsModal: React.FC<EditorSettingsModalProps> = ({
               <option value="qwen/qwen3.8-27b">qwen/qwen3.8-27b</option>
             </select>
           </label>
+          <p className="settings-hint">
+            AI ghost text (Tab to accept) uses the provider, key and model selected in the AI Agent
+            panel (TokenRouter, Groq, OpenRouter, OpenAI, Ollama, Custom). Leave the key above empty
+            to use that provider; entering a Groq key here overrides it.
+          </p>
         </div>
       </div>
     </div>

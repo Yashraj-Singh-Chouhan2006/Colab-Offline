@@ -629,15 +629,88 @@ export async function buildApiApp(options: ApiAppOptions): Promise<FastifyInstan
       suffix?: string;
       groqApiKey?: string;
       groqModel?: string;
+      providerId?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
     };
-    const apiKey = body?.groqApiKey?.trim() || options.groqApiKey || process.env.GROQ_API_KEY;
-    if (!apiKey) {
-      return reply.code(503).send({ error: 'GROQ_API_KEY is not configured' });
-    }
     const prefix = typeof body?.prefix === 'string' ? body.prefix.slice(-2000) : '';
     const suffix = typeof body?.suffix === 'string' ? body.suffix.slice(0, 500) : '';
     if (!prefix.trim()) {
       return { suggestion: '' };
+    }
+
+    // Generic OpenAI-compatible provider path (TokenRouter, OpenRouter, OpenAI, Groq, Ollama, custom).
+    const requestedBase = typeof body?.baseUrl === 'string' ? body.baseUrl.trim().replace(/\/+$/, '') : '';
+    const requestedKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+    const requestedModel = typeof body?.model === 'string' ? body.model.trim() : '';
+    if (requestedBase && requestedModel) {
+      let parsedBase: URL;
+      try {
+        parsedBase = new URL(requestedBase);
+      } catch {
+        return reply.code(400).send({ error: 'Invalid baseUrl' });
+      }
+      const host = parsedBase.hostname.toLowerCase();
+      const allowedHosts = new Set([
+        'api.groq.com',
+        'api.tokenrouter.io',
+        'openrouter.ai',
+        'api.openai.com',
+        'localhost',
+        '127.0.0.1',
+      ]);
+      if (!allowedHosts.has(host) || (parsedBase.protocol !== 'https:' && host !== 'localhost' && host !== '127.0.0.1')) {
+        return reply.code(403).send({ error: 'Provider base URL is not allowed' });
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 6000);
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (requestedKey) headers.Authorization = `Bearer ${requestedKey}`;
+        const res = await fetch(`${requestedBase}/chat/completions`, {
+          method: 'POST',
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            model: requestedModel,
+            temperature: 0.1,
+            max_tokens: 160,
+            stream: false,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are an inline code completion engine. Output ONLY the exact code continuation that belongs immediately at the cursor between PREFIX and SUFFIX. Do not repeat PREFIX, do not add markdown fences, and do not explain.',
+              },
+              {
+                role: 'user',
+                content: `File: ${typeof body?.filePath === 'string' ? body.filePath : 'untitled'} (${
+                  typeof body?.languageId === 'string' ? body.languageId : 'plaintext'
+                })\n<PREFIX>\n${prefix}\n</PREFIX>\n<SUFFIX>\n${suffix}\n</SUFFIX>`,
+              },
+            ],
+          }),
+        });
+        if (!res.ok) {
+          return reply.code(502).send({ error: `AI provider error (${res.status})` });
+        }
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        let suggestion = data.choices?.[0]?.message?.content ?? '';
+        suggestion = suggestion.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, '');
+        return { suggestion };
+      } catch {
+        return { suggestion: '' };
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    const apiKey = body?.groqApiKey?.trim() || options.groqApiKey || process.env.GROQ_API_KEY;
+    if (!apiKey) {
+      return reply.code(503).send({ error: 'GROQ_API_KEY is not configured' });
     }
 
     const model =

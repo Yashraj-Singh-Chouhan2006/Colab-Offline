@@ -399,6 +399,13 @@ namespace OfflineMesh.Desktop
                     }
 
                     if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
+                        path == "/api/v1/ai/complete")
+                    {
+                        HandleAiComplete(stream, request);
+                        return;
+                    }
+
+                    if (request.Method.Equals("POST", StringComparison.OrdinalIgnoreCase) &&
                         path == "/api/v1/terminal/run-file")
                     {
                         if (!HasValidApiToken(request) && !IsAuthorizedGuestTerminal(request, isLoopback))
@@ -703,6 +710,176 @@ namespace OfflineMesh.Desktop
                 return value.ToString();
             }
             return string.Empty;
+        }
+
+        private void HandleAiComplete(NetworkStream stream, RequestData request)
+        {
+            Dictionary<string, object> body = DeserializeBody(request);
+            if (body == null)
+            {
+                WriteError(stream, 400, "Invalid JSON body");
+                return;
+            }
+            string prefix = GetString(body, "prefix");
+            if (prefix.Length > 2000) prefix = prefix.Substring(prefix.Length - 2000);
+            string suffix = GetString(body, "suffix");
+            if (suffix.Length > 500) suffix = suffix.Substring(0, 500);
+            if (prefix.Trim().Length == 0)
+            {
+                Dictionary<string, object> empty = new Dictionary<string, object>();
+                empty["suggestion"] = "";
+                WriteJson(stream, 200, "OK", empty, false);
+                return;
+            }
+
+            string baseUrl = GetString(body, "baseUrl").Trim().TrimEnd('/');
+            string apiKey = GetString(body, "apiKey").Trim();
+            string model = GetString(body, "model").Trim();
+            if (baseUrl.Length > 0 && model.Length > 0)
+            {
+                Uri parsed;
+                if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out parsed) ||
+                    (parsed.Scheme != Uri.UriSchemeHttps &&
+                     !(parsed.Scheme == Uri.UriSchemeHttp && (parsed.Host == "localhost" || parsed.Host == "127.0.0.1"))))
+                {
+                    WriteError(stream, 403, "Provider base URL is not allowed");
+                    return;
+                }
+                string host = parsed.Host.ToLowerInvariant();
+                if (host != "api.groq.com" && host != "api.tokenrouter.io" &&
+                    host != "openrouter.ai" && host != "api.openai.com" &&
+                    host != "localhost" && host != "127.0.0.1")
+                {
+                    WriteError(stream, 403, "Provider base URL is not allowed");
+                    return;
+                }
+            }
+            else
+            {
+                apiKey = GetString(body, "groqApiKey").Trim();
+                if (apiKey.Length == 0) apiKey = Environment.GetEnvironmentVariable("GROQ_API_KEY") ?? string.Empty;
+                if (apiKey.Length == 0)
+                {
+                    WriteError(stream, 503, "GROQ_API_KEY is not configured");
+                    return;
+                }
+                baseUrl = "https://api.groq.com/openai/v1";
+                model = GetString(body, "groqModel").Trim();
+                if (model.Length == 0) model = Environment.GetEnvironmentVariable("GROQ_MODEL") ?? string.Empty;
+                if (model.Length == 0) model = "openai/gpt-oss-20b";
+            }
+
+            string filePath = GetString(body, "filePath");
+            if (filePath.Length == 0) filePath = "untitled";
+            string languageId = GetString(body, "languageId");
+            if (languageId.Length == 0) languageId = "plaintext";
+
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = int.MaxValue;
+                Dictionary<string, object> systemMessage = new Dictionary<string, object>();
+                systemMessage["role"] = "system";
+                systemMessage["content"] = "You are an inline code completion engine. Output ONLY the exact code continuation that belongs immediately at the cursor between PREFIX and SUFFIX. Do not repeat PREFIX, do not add markdown fences, and do not explain.";
+                Dictionary<string, object> userMessage = new Dictionary<string, object>();
+                userMessage["role"] = "user";
+                userMessage["content"] = "File: " + filePath + " (" + languageId + ")\n<PREFIX>\n" + prefix + "\n</PREFIX>\n<SUFFIX>\n" + suffix + "\n</SUFFIX>";
+                List<object> messages = new List<object>();
+                messages.Add(systemMessage);
+                messages.Add(userMessage);
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["model"] = model;
+                payload["temperature"] = 0.1;
+                payload["max_tokens"] = 160;
+                payload["stream"] = false;
+                payload["messages"] = messages;
+                string payloadJson = serializer.Serialize(payload);
+
+                HttpWebRequest webRequest = (HttpWebRequest)WebRequest.Create(baseUrl + "/chat/completions");
+                webRequest.Method = "POST";
+                webRequest.Timeout = 8000;
+                webRequest.ReadWriteTimeout = 8000;
+                webRequest.ContentType = "application/json";
+                if (apiKey.Length > 0)
+                {
+                    webRequest.Headers["Authorization"] = "Bearer " + apiKey;
+                }
+                byte[] requestBytes = Encoding.UTF8.GetBytes(payloadJson);
+                using (Stream upload = webRequest.GetRequestStream())
+                {
+                    upload.Write(requestBytes, 0, requestBytes.Length);
+                }
+                HttpWebResponse webResponse = null;
+                try
+                {
+                    webResponse = (HttpWebResponse)webRequest.GetResponse();
+                }
+                catch (WebException ex)
+                {
+                    webResponse = ex.Response as HttpWebResponse;
+                    if (webResponse == null)
+                    {
+                        WriteError(stream, 502, "AI provider request failed: " + ex.Message);
+                        return;
+                    }
+                }
+                using (webResponse)
+                {
+                    string responseText = string.Empty;
+                    using (Stream responseStream = webResponse.GetResponseStream())
+                    {
+                        if (responseStream != null)
+                        {
+                            using (StreamReader reader = new StreamReader(responseStream, Encoding.UTF8))
+                            {
+                                responseText = reader.ReadToEnd();
+                            }
+                        }
+                    }
+                    if ((int)webResponse.StatusCode < 200 || (int)webResponse.StatusCode >= 300)
+                    {
+                        WriteError(stream, 502, "AI provider returned HTTP " + ((int)webResponse.StatusCode).ToString(CultureInfo.InvariantCulture));
+                        return;
+                    }
+                    string suggestion = string.Empty;
+                    try
+                    {
+                        Dictionary<string, object> parsedResponse = serializer.Deserialize<Dictionary<string, object>>(responseText);
+                        object choicesObj;
+                        if (parsedResponse != null && parsedResponse.TryGetValue("choices", out choicesObj))
+                        {
+                            object[] choices = choicesObj as object[];
+                            if (choices != null && choices.Length > 0)
+                            {
+                                Dictionary<string, object> first = choices[0] as Dictionary<string, object>;
+                                object messageObj;
+                                if (first != null && first.TryGetValue("message", out messageObj))
+                                {
+                                    Dictionary<string, object> message = messageObj as Dictionary<string, object>;
+                                    object contentObj;
+                                    if (message != null && message.TryGetValue("content", out contentObj) && contentObj != null)
+                                    {
+                                        suggestion = contentObj.ToString();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Malformed provider response is treated as an empty suggestion.
+                    }
+                    suggestion = Regex.Replace(suggestion, "^```[a-zA-Z]*\\n?", "");
+                    suggestion = Regex.Replace(suggestion, "```$", "");
+                    Dictionary<string, object> result = new Dictionary<string, object>();
+                    result["suggestion"] = suggestion;
+                    WriteJson(stream, 200, "OK", result, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteError(stream, 502, "AI completion failed: " + ex.Message);
+            }
         }
 
         private void HandleRunFile(NetworkStream stream, RequestData request)
