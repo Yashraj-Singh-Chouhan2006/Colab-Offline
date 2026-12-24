@@ -94,8 +94,6 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
     }
   };
 
-  if (!open) return null;
-
   const [lanOrigin, setLanOrigin] = useState<string>('');
 
   useEffect(() => {
@@ -136,6 +134,8 @@ export const CollaborationPanel: React.FC<CollaborationPanelProps> = ({
         .finally(() => setBusy(false));
     }
   }, [mesh]);
+
+  if (!open) return null;
 
   const showError = (err: unknown): void => {
     setError(err instanceof Error ? err.message : String(err));
