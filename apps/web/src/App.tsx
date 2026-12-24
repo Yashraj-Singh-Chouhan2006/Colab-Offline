@@ -13,6 +13,7 @@ import {
   getFileText,
 } from '@offlinemesh/crdt-engine';
 import { extractFileSymbols, WorkspaceSymbolItem } from './editor/autocomplete';
+import { runPythonInBrowser } from './editor/pythonRunner';
 import { ConflictJournal } from '@offlinemesh/conflict-engine';
 import { SyncStatusBadge } from './components/SyncStatusBadge';
 import { CodeEditor, CodeEditorHandle, CursorPosition } from './components/CodeEditor';
@@ -639,9 +640,24 @@ export const App: React.FC = () => {
       // Fall back to in-browser JS sandbox when API is offline.
     }
 
+    const isPy = /\.py$/i.test(activeFile.path);
+    if (isPy) {
+      appendLog('Run', 'Loading in-browser Python (Pyodide)…');
+      try {
+        const res = await runPythonInBrowser(code);
+        const msg = `${activeFile.path} (browser Python):\n${res.output}`;
+        appendLog('Run', msg);
+        return msg;
+      } catch (err) {
+        const msg = `Python browser error: ${err instanceof Error ? err.message : String(err)}`;
+        appendLog('Run', msg);
+        return msg;
+      }
+    }
+
     const isJs = /\.(js|mjs|cjs)$/i.test(activeFile.path);
     if (!isJs) {
-      const msg = `Backend offline; browser fallback only runs .js files (${activeFile.path}).`;
+      const msg = `Backend offline; browser fallback only runs .js and .py files (${activeFile.path}).`;
       appendLog('Run', msg);
       return msg;
     }
