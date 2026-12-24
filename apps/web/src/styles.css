@@ -3374,3 +3374,97 @@ button {
   45% { opacity: 0.96; transform: scale(1.018); filter: brightness(1.38); }
   100% { opacity: 0; transform: translateY(-14px) scale(0.93); filter: brightness(1.7); }
 }
+
+/* --- Sync Capsule Line-by-Line Diff Highlighting --- */
+.med-diff-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.med-diff-summary__add {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.med-diff-summary__del {
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(244, 63, 94, 0.16);
+  color: #fb7185;
+  border: 1px solid rgba(251, 113, 133, 0.35);
+}
+
+.med-diff-code {
+  max-height: 230px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: #090d16;
+  padding: 6px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.med-capsule-pane--powder .med-diff-code {
+  border-color: rgba(56, 189, 248, 0.35);
+  box-shadow: inset 0 0 18px rgba(56, 189, 248, 0.08);
+}
+
+.med-capsule-card--pasting .med-capsule-pane--powder .med-diff-code {
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.85), 0 0 28px rgba(250, 204, 21, 0.55);
+}
+
+.med-diff-line {
+  display: grid;
+  grid-template-columns: 34px 16px minmax(0, 1fr);
+  padding: 0 10px 0 6px;
+  white-space: pre;
+  color: #cbd5e1;
+}
+
+.med-diff-line--removed {
+  background: rgba(244, 63, 94, 0.18);
+  border-left: 3px solid #fb7185;
+  padding-left: 3px;
+  color: #fecdd3;
+}
+
+.med-diff-line--added {
+  background: rgba(16, 185, 129, 0.18);
+  border-left: 3px solid #34d399;
+  padding-left: 3px;
+  color: #d1fae5;
+}
+
+.med-diff-ln {
+  color: #64748b;
+  text-align: right;
+  padding-right: 8px;
+  user-select: none;
+}
+
+.med-diff-sign {
+  font-weight: 700;
+  user-select: none;
+}
+
+.med-diff-line--removed .med-diff-sign {
+  color: #fb7185;
+}
+
+.med-diff-line--added .med-diff-sign {
+  color: #34d399;
+}
+
+.med-diff-text {
+  overflow-x: visible;
+}

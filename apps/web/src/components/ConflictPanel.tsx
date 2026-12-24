@@ -10,6 +10,85 @@ export interface ConflictPanelProps {
 
 const POWDER_PARTICLES = Array.from({ length: 18 }, (_, i) => i);
 
+interface DiffLine {
+  lineNumber: number;
+  text: string;
+  kind: 'same' | 'removed' | 'added';
+}
+
+function computeSideBySideDiff(
+  localText: string,
+  remoteText: string,
+): { localLines: DiffLine[]; remoteLines: DiffLine[]; addedCount: number; removedCount: number } {
+  const a = localText.split('\n');
+  const b = remoteText.split('\n');
+  const m = a.length;
+  const n = b.length;
+
+  // Guard for very large files: fall back to simple set-based line comparison.
+  if (m * n > 250000) {
+    const aSet = new Set(a);
+    const bSet = new Set(b);
+    let removedCount = 0;
+    let addedCount = 0;
+    const localLines: DiffLine[] = a.map((text, idx) => {
+      const removed = !bSet.has(text);
+      if (removed) removedCount += 1;
+      return { lineNumber: idx + 1, text, kind: removed ? 'removed' : 'same' };
+    });
+    const remoteLines: DiffLine[] = b.map((text, idx) => {
+      const added = !aSet.has(text);
+      if (added) addedCount += 1;
+      return { lineNumber: idx + 1, text, kind: added ? 'added' : 'same' };
+    });
+    return { localLines, remoteLines, addedCount, removedCount };
+  }
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i][j] =
+        a[i] === b[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+
+  const localLines: DiffLine[] = [];
+  const remoteLines: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  let removedCount = 0;
+  let addedCount = 0;
+
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      localLines.push({ lineNumber: i + 1, text: a[i], kind: 'same' });
+      remoteLines.push({ lineNumber: j + 1, text: b[j], kind: 'same' });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      localLines.push({ lineNumber: i + 1, text: a[i], kind: 'removed' });
+      removedCount += 1;
+      i += 1;
+    } else {
+      remoteLines.push({ lineNumber: j + 1, text: b[j], kind: 'added' });
+      addedCount += 1;
+      j += 1;
+    }
+  }
+  while (i < m) {
+    localLines.push({ lineNumber: i + 1, text: a[i], kind: 'removed' });
+    removedCount += 1;
+    i += 1;
+  }
+  while (j < n) {
+    remoteLines.push({ lineNumber: j + 1, text: b[j], kind: 'added' });
+    addedCount += 1;
+    j += 1;
+  }
+
+  return { localLines, remoteLines, addedCount, removedCount };
+}
+
 export const ConflictPanel: React.FC<ConflictPanelProps> = ({
   conflicts,
   files = [],
@@ -105,6 +184,12 @@ export const ConflictPanel: React.FC<ConflictPanelProps> = ({
           {openConflicts.map((c) => {
             const isPasting = pastingId === c.conflictId;
             const showCombined = Boolean(showCombinedFor[c.conflictId]);
+            const localText = getSnapshot(c.localContentRef) ?? '';
+            const remoteText = getSnapshot(c.remoteContentRef) ?? '';
+            const { localLines, remoteLines, addedCount, removedCount } = computeSideBySideDiff(
+              localText,
+              remoteText,
+            );
             return (
               <div
                 key={c.conflictId}
@@ -114,6 +199,10 @@ export const ConflictPanel: React.FC<ConflictPanelProps> = ({
                   <div className="conflict-card__meta">
                     <strong>{fileNameFor(c.fileId)}</strong> —{' '}
                     <span>{c.evidence?.[0] ?? c.conflictKind}</span>
+                    <span className="med-diff-summary">
+                      <span className="med-diff-summary__add">+{addedCount}</span>
+                      <span className="med-diff-summary__del">-{removedCount}</span>
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -132,11 +221,37 @@ export const ConflictPanel: React.FC<ConflictPanelProps> = ({
                 <div className="med-capsule-diff-grid">
                   <div className="med-capsule-pane">
                     <h4>Current (Your File)</h4>
-                    <pre>{getSnapshot(c.localContentRef) ?? '(unavailable)'}</pre>
+                    <div className="med-diff-code" role="region" aria-label="Current file diff">
+                      {localLines.map((line) => (
+                        <div
+                          key={`l-${line.lineNumber}`}
+                          className={`med-diff-line med-diff-line--${line.kind}`}
+                        >
+                          <span className="med-diff-ln">{line.lineNumber}</span>
+                          <span className="med-diff-sign">
+                            {line.kind === 'removed' ? '-' : ' '}
+                          </span>
+                          <span className="med-diff-text">{line.text || ' '}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                   <div className="med-capsule-pane med-capsule-pane--powder">
                     <h4>Incoming (Offline Peer)</h4>
-                    <pre>{getSnapshot(c.remoteContentRef) ?? '(unavailable)'}</pre>
+                    <div className="med-diff-code" role="region" aria-label="Incoming file diff">
+                      {remoteLines.map((line) => (
+                        <div
+                          key={`r-${line.lineNumber}`}
+                          className={`med-diff-line med-diff-line--${line.kind}`}
+                        >
+                          <span className="med-diff-ln">{line.lineNumber}</span>
+                          <span className="med-diff-sign">
+                            {line.kind === 'added' ? '+' : ' '}
+                          </span>
+                          <span className="med-diff-text">{line.text || ' '}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
